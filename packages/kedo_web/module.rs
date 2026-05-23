@@ -7,7 +7,7 @@ use crate::{
     signals::signal_exports,
     StreamResourceModule,
 };
-use kedo_core::{downcast_state, JsProctectedCallable, ModuleSource};
+use kedo_core::{downcast_state, ModuleSource, ProtectedCallable};
 use rust_jsc::{
     callback, JSArrayBuffer, JSContext, JSFunction, JSObject, JSResult, JSValue,
 };
@@ -21,7 +21,7 @@ pub fn is_array_buffer_detached(
     object: JSObject,
 ) -> JSResult<JSValue> {
     let array_buffer = JSArrayBuffer::from_object(object);
-    Ok(JSValue::boolean(&ctx, array_buffer.is_detached()))
+    Ok(JSValue::boolean(&ctx, array_buffer.is_detached()?))
 }
 
 #[callback]
@@ -36,11 +36,10 @@ pub fn queue_internal_timeout(
     let function = JSFunction::from(function);
     let timeout = args[1].as_number()? as u64;
     let args = args[2..].to_vec();
-    function.protect();
     let id = state.timers().add_timer(
         Duration::from_millis(timeout),
         kedo_std::TimerType::Timeout,
-        JsProctectedCallable::new(function, args),
+        ProtectedCallable::new(function, args),
         Some(true),
     );
 
@@ -103,11 +102,57 @@ impl ModuleSource for WebModule {
 mod tests {
 
     use super::*;
+    use crate::{
+        DecodedStreamResource, EncodingTextDecoder, FetchClientResource,
+        FetchRequestResource, HttpRequestResource, InternalSignal,
+        ReadableStreamResource, ReadableStreamResourceReader, RequestEventResource,
+        UnboundedBufferChannelReaderResource, UrlRecord,
+    };
+    use kedo_core::{
+        AsyncJobQueue, ClassTable, CoreModuleLoader, CoreState, ProtectedCallable,
+        ProtoTable,
+    };
+    use kedo_std::TimerQueue;
     use rust_jsc::JSContext;
+
+    fn setup_context() -> rust_jsc::JSGlobalContext {
+        let ctx = JSContext::new();
+        let mut class_table = ClassTable::new();
+        let mut proto_table = ProtoTable::new();
+
+        UrlRecord::init_class(&mut class_table).unwrap();
+        EncodingTextDecoder::init_class(&mut class_table).unwrap();
+        ReadableStreamResourceReader::init_class(&mut class_table).unwrap();
+        FetchClientResource::init_class(&mut class_table).unwrap();
+        InternalSignal::init_class(&mut class_table).unwrap();
+        FetchRequestResource::init_class(&mut class_table).unwrap();
+        HttpRequestResource::init_class(&mut class_table).unwrap();
+        ReadableStreamResource::init_class(&mut class_table).unwrap();
+        DecodedStreamResource::init_class(&mut class_table).unwrap();
+        RequestEventResource::init_class(&mut class_table).unwrap();
+        UnboundedBufferChannelReaderResource::init_class(&mut class_table).unwrap();
+
+        UrlRecord::init_proto(&mut proto_table, &mut class_table, &ctx).unwrap();
+        ReadableStreamResource::init_proto(&mut proto_table, &mut class_table, &ctx)
+            .unwrap();
+        EncodingTextDecoder::init_proto(&mut proto_table, &mut class_table, &ctx)
+            .unwrap();
+        InternalSignal::init_proto(&mut proto_table, &mut class_table, &ctx).unwrap();
+
+        let state = CoreState::new(
+            AsyncJobQueue::new(),
+            TimerQueue::<ProtectedCallable>::new(),
+            class_table,
+            proto_table,
+            CoreModuleLoader::default(),
+        );
+        ctx.set_shared_data(Box::new(state));
+        ctx
+    }
 
     #[test]
     fn test_utils_module() {
-        let ctx = JSContext::new();
+        let ctx = setup_context();
         let module = WebModule;
         let exports = module.evaluate(&ctx, "@kedo:op/web");
         assert!(exports.has_property("is_array_buffer_detached"));

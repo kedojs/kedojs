@@ -23,7 +23,7 @@ edition = "2021"
 repository = "https://github.com/kedojs/kedojs"
 
 [workspace.dependencies]
-rust_jsc = { path = "/Users/kcaicedo/Documents/Projects/rust-jsc" }
+rust_jsc = { path = "../rust-jsc" }
 # rust_jsc = "0.3.0"
 tokio = { version = "1.44.1", features = ["full"] }
 tokio-util = { version = "0.7.14", features = ["codec", "io"] }

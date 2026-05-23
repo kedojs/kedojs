@@ -16,21 +16,22 @@ use kedo_web::{
 };
 use rust_jsc::{
     callback, uncaught_exception, uncaught_exception_event_loop, JSContext, JSError,
-    JSFunction, JSObject, JSResult, JSString, JSValue,
+    JSFunction, JSGlobalContext, JSObject, JSResult, JSString, JSValue, ProtectedValue,
 };
 use std::{
-    sync::Arc,
+    rc::Rc,
     task::{Context, Poll},
 };
 
 pub struct Runtime {
-    context: Arc<JSContext>,
+    context: Rc<JSGlobalContext>,
     state: CoreState,
+    _unhandled_rejection: ProtectedValue,
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.context.set_shared_data(Box::new(()));
+        self.context.drop_shared_data::<Box<CoreState>>();
     }
 }
 
@@ -52,7 +53,7 @@ impl Runtime {
             Some("unhandled_rejection"),
             Some(Self::unhandled_rejection),
         );
-        unhandled_rejection.protect(); // Protect the function from GC
+        let unhandled_rejection_protection = unhandled_rejection.protected();
         context
             .set_unhandled_rejection_callback(unhandled_rejection.into())
             .unwrap();
@@ -70,11 +71,14 @@ impl Runtime {
         );
         context.set_shared_data(Box::new(state.clone()));
         let runtime = Runtime {
-            context: Arc::new(context),
+            context: Rc::new(context),
             state,
+            _unhandled_rejection: unhandled_rejection_protection,
         };
 
-        runtime.init_module();
+        runtime
+            .init_module()
+            .expect("Failed to initialize KedoJS modules");
         runtime
     }
 
@@ -84,7 +88,7 @@ impl Runtime {
     }
 
     pub fn evaluate_module(&self, filename: &str) -> JSResult<()> {
-        self.context.evaluate_module(filename)
+        self.context.evaluate_module(filename).map(|_| ())
     }
 
     #[callback]
@@ -125,6 +129,7 @@ impl Runtime {
     ) -> JSResult<()> {
         self.context
             .evaluate_module_from_source(source, source_url, starting_line_number)
+            .map(|_| ())
     }
 
     fn init_module_loaders(module_loader: &mut CoreModuleLoader) {
@@ -132,17 +137,17 @@ impl Runtime {
         module_loader.add_source(FileSystemModuleLoader);
     }
 
-    fn init_module(&self) {
-        self.state.module_loader().borrow().init(&self.context);
+    fn init_module(&self) -> JSResult<()> {
+        self.state.module_loader().borrow().init(&self.context)?;
         Console::init_globals(&self.context).unwrap();
         Timer::init_globals(&self.context).unwrap();
         let kedo = JSObject::new(&self.context);
-        kedo.protect();
 
         self.context
             .global_object()
             .set_property("Kedo", &kedo, Default::default())
             .unwrap();
+        Ok(())
     }
 
     fn init_class(class_manager: &mut ClassTable) {
@@ -193,7 +198,7 @@ impl Runtime {
         self.context.evaluate_script(script, line)
     }
 
-    pub fn link_and_evaluate(&self, key: &str) -> JSValue {
+    pub fn link_and_evaluate(&self, key: &str) -> JSResult<JSValue> {
         self.context.link_and_evaluate_module(key)
     }
 

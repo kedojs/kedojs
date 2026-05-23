@@ -1,3 +1,5 @@
+# Define variables
+IMAGE_NAME := kedocore
 # Run: make [target] [file=filename]
 # How to run test for a module: make test-module module=text_encoding::tests
 
@@ -18,6 +20,14 @@ build:
 
 release:
 	(RUSTFLAGS='-Cforce-frame-pointers=yes' cargo build --release --manifest-path ./cli/Cargo.toml)
+
+docker-musl-release:
+# if .libs directory does not exist, create it
+	@if [ ! -d ".build" ]; then \
+		mkdir .build; \
+	fi
+# -v /home/kcaicedo/Documents/Projects/rust-jsc:/usr/src/rust-jsc 
+	docker build -t "$(IMAGE_NAME)-musl" -f Dockerfile.musl .
 
 build-lib:
 	(cargo build)

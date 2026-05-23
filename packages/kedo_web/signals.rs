@@ -1,9 +1,9 @@
 use futures::channel::oneshot;
 use kedo_core::{downcast_state, ClassTable, ProtoTable};
-use kedo_utils::{downcast_ref, drop_ptr};
+use kedo_utils::downcast_ref;
 use rust_jsc::{
-    callback, class::ClassError, constructor, finalize, JSClass, JSClassAttribute,
-    JSContext, JSError, JSFunction, JSObject, JSResult, JSValue, PrivateData,
+    callback, class::ClassError, constructor, JSClass, JSClassAttribute, JSContext,
+    JSError, JSFunction, JSObject, JSResult, JSValue,
 };
 use std::{
     future::Future,
@@ -62,9 +62,8 @@ impl InternalSignal {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
             .call_as_constructor(Some(Self::constructor))
-            .set_finalize(Some(Self::finalize))
             .set_attributes(JSClassAttribute::NoAutomaticPrototype.into())
-            .build()?;
+            .build::<InternalSignal>()?;
 
         manaager.insert(class);
         Ok(())
@@ -95,13 +94,6 @@ impl InternalSignal {
         Ok(())
     }
 
-    /// finalize is called when the object is being garbage collected.
-    /// This is the place to clean up any resources that the object may hold.
-    #[finalize]
-    fn finalize(data_ptr: PrivateData) {
-        drop_ptr::<InternalSignal>(data_ptr);
-    }
-
     #[constructor]
     fn constructor(
         ctx: JSContext,
@@ -115,8 +107,7 @@ impl InternalSignal {
             sender: Some(sender),
             signal: Some(oneshot_signal),
         };
-        let object =
-            class.object::<InternalSignal>(&ctx, Some(Box::new(internal_signal)));
+        let object = class.object::<InternalSignal>(&ctx, Some(internal_signal));
 
         object.set_prototype(&constructor);
         Ok(object.into())

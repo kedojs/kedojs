@@ -1,9 +1,11 @@
 use crate::state::downcast_state;
 use rust_jsc::{
-    module_evaluate, module_fetch, module_import_meta, module_resolve, JSContext,
-    JSModuleLoader, JSObject, JSStringProctected, JSValue,
+    module_evaluate, module_fetch, module_import_meta,
+    module_loader::{read_file_module_source, resolve_file_module_specifier},
+    module_resolve, JSContext, JSModuleLoader, JSObject, JSResult, JSStringProtected,
+    JSValue,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 #[macro_export]
 macro_rules! define_exports {
@@ -72,6 +74,7 @@ pub struct CoreModuleLoader {
     loaders: Vec<Box<dyn ModuleLoader>>,
     sources: HashMap<String, Box<dyn ModuleSource>>,
     fs_loader: Option<Box<dyn ModuleLoader>>,
+    use_file_system_loader: bool,
     import_meta: Option<ModuleImportMetaFn>,
     module_loader: JSModuleLoader,
 }
@@ -79,10 +82,10 @@ pub struct CoreModuleLoader {
 impl CoreModuleLoader {
     pub fn default() -> Self {
         let module_loader = JSModuleLoader {
-            disableBuiltinFileSystemLoader: false,
             moduleLoaderResolve: Some(Self::resolve),
             moduleLoaderEvaluate: Some(Self::evaluate_virtual),
             moduleLoaderFetch: Some(Self::module_loader_fetch),
+            moduleLoaderFetchSource: None,
             moduleLoaderCreateImportMetaProperties: Some(Self::import_meta_properties),
         };
 
@@ -90,17 +93,18 @@ impl CoreModuleLoader {
             loaders: Vec::new(),
             sources: HashMap::new(),
             fs_loader: None,
+            use_file_system_loader: false,
             import_meta: None,
             module_loader,
         }
     }
 
     pub fn disable_builtin_fs_loader(&mut self) {
-        self.module_loader.disableBuiltinFileSystemLoader = true;
+        self.use_file_system_loader = false;
     }
 
     pub fn enable_builtin_fs_loader(&mut self) {
-        self.module_loader.disableBuiltinFileSystemLoader = false;
+        self.use_file_system_loader = true;
     }
 
     pub fn set_import_meta(&mut self, import_meta: ModuleImportMetaFn) {
@@ -109,15 +113,31 @@ impl CoreModuleLoader {
 
     pub fn set_file_system_loader(&mut self, loader: impl ModuleLoader + 'static) {
         self.fs_loader = Some(Box::new(loader));
-        self.module_loader.disableBuiltinFileSystemLoader = true;
+        self.use_file_system_loader = true;
     }
 
-    pub fn init(&self, ctx: &JSContext) {
-        let synthenic_keys: Vec<JSStringProctected> =
-            self.sources.keys().map(|k| k.as_str().into()).collect();
+    pub fn init(&self, ctx: &JSContext) -> JSResult<()> {
+        for (module_id, source) in &self.sources {
+            let exports = source.evaluate(ctx, module_id);
+            let names: Vec<String> = exports
+                .get_property_names()
+                .map(|name| name.to_string())
+                .collect();
+            let values: Vec<JSValue> = names
+                .iter()
+                .map(|name| exports.get_property(name.as_str()))
+                .collect::<JSResult<_>>()?;
+            let synthetic_exports: Vec<(&str, &JSValue)> = names
+                .iter()
+                .zip(values.iter())
+                .map(|(name, value)| (name.as_str(), value))
+                .collect();
 
-        ctx.set_virtual_module_keys(synthenic_keys.as_slice());
+            ctx.create_synthetic_module(module_id, synthetic_exports.as_slice())?;
+        }
+
         ctx.set_module_loader(self.module_loader.clone());
+        Ok(())
     }
 
     pub fn add_loader(&mut self, loader: impl ModuleLoader + 'static) {
@@ -133,18 +153,25 @@ impl CoreModuleLoader {
     fn resolve(
         ctx: JSContext,
         module_name: JSValue,
-        _referrer: JSValue,
+        referrer: JSValue,
         _script_fetcher: JSValue,
-    ) -> JSStringProctected {
+    ) -> JSStringProtected {
         let state = downcast_state(&ctx);
         let module_loader = state.module_loader().borrow();
         let module_id = module_name
             .as_string()
             .expect("Module name must be a string")
             .to_string();
+        let referrer = referrer.as_string().ok().map(|value| value.to_string());
 
         if let Some(_) = module_loader.sources.get(&module_id) {
             return module_id.into();
+        }
+
+        if let Some(file_module) =
+            resolve_file_module_specifier(&module_id, referrer.as_deref())
+        {
+            return file_module.into();
         }
 
         for loader in module_loader.loaders.iter() {
@@ -153,7 +180,7 @@ impl CoreModuleLoader {
             }
         }
 
-        if module_loader.module_loader.disableBuiltinFileSystemLoader {
+        if module_loader.use_file_system_loader {
             if let Some(fs_loader) = &module_loader.fs_loader {
                 return fs_loader.resolve(&module_id).unwrap().into();
             }
@@ -184,7 +211,7 @@ impl CoreModuleLoader {
         module_name: JSValue,
         _attributes_value: JSValue,
         _script_fetcher: JSValue,
-    ) -> JSStringProctected {
+    ) -> JSStringProtected {
         let binding = downcast_state(&ctx);
         let loader = binding.module_loader().borrow();
         let module_id = module_name
@@ -192,13 +219,19 @@ impl CoreModuleLoader {
             .expect("Module name must be a string")
             .to_string();
 
+        if let Some(file_path) = file_module_path(&module_id) {
+            if let Some(source) = read_file_module_source(&file_path) {
+                return source.into();
+            }
+        }
+
         for loader in loader.loaders.iter() {
             if loader.can_handle(&module_id) {
                 return loader.load(&module_id).unwrap().into();
             }
         }
 
-        if loader.module_loader.disableBuiltinFileSystemLoader {
+        if loader.use_file_system_loader {
             if let Some(fs_loader) = &loader.fs_loader {
                 return fs_loader.load(&module_id).unwrap().into();
             }
@@ -221,6 +254,15 @@ impl CoreModuleLoader {
             JSObject::new(&ctx)
         }
     }
+}
+
+fn file_module_path(module_id: &str) -> Option<PathBuf> {
+    if let Some(path) = module_id.strip_prefix("file://") {
+        return Some(PathBuf::from(path));
+    }
+
+    let path = PathBuf::from(module_id);
+    path.is_absolute().then_some(path)
 }
 
 #[cfg(test)]
@@ -308,7 +350,7 @@ mod tests {
         loader.add_source(syn_module);
 
         let ctx = JSContext::new();
-        loader.init(&ctx);
+        loader.init(&ctx).unwrap();
 
         let state = new_context_state(loader);
         ctx.set_shared_data(Box::new(state));
@@ -396,7 +438,7 @@ mod tests {
         loader.add_loader(mock_loader);
 
         let ctx = JSContext::new();
-        loader.init(&ctx);
+        loader.init(&ctx).unwrap();
 
         let state = new_context_state(loader);
         ctx.set_shared_data(Box::new(state));
@@ -477,7 +519,7 @@ mod tests {
         loader.add_loader(file_system_loader);
 
         let ctx = JSContext::new();
-        loader.init(&ctx);
+        loader.init(&ctx).unwrap();
 
         let state = new_context_state(loader);
         ctx.set_shared_data(Box::new(state));

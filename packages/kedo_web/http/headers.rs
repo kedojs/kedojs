@@ -15,6 +15,7 @@ impl HeadersMapExt<hyper::header::HeaderMap> for hyper::header::HeaderMap {
         ctx: &rust_jsc::JSContext,
     ) -> rust_jsc::JSResult<rust_jsc::JSValue> {
         let mut response_headers: Vec<rust_jsc::JSValue> = vec![];
+        let mut header_guards = Vec::new();
         for (key, value) in self.iter() {
             let key = rust_jsc::JSValue::string(ctx, JSString::from(key.as_str()));
             let value = rust_jsc::JSValue::string(
@@ -26,16 +27,11 @@ impl HeadersMapExt<hyper::header::HeaderMap> for hyper::header::HeaderMap {
                 ),
             );
             let header = JSArray::new_array(ctx, &[key, value])?;
-            // We need to protect the header object to prevent it from being garbage collected
-            header.protect();
+            header_guards.push(header.protected());
             response_headers.push(header.into());
         }
 
         let headers = JSArray::new_array(ctx, response_headers.as_slice())?;
-        // Then unprotect the headers array to prevent memory leaks
-        response_headers
-            .iter()
-            .for_each(|header| header.unprotect());
         Ok(headers.into())
     }
 

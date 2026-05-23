@@ -7,7 +7,7 @@ use kedo_std::{
     BufferChannel, HttpResponse, InternalBodyStream, ResponseBody, StreamDecoder,
     StreamEncoder, UnboundedBufferChannel,
 };
-use kedo_utils::downcast_ref;
+use kedo_utils::{downcast_ref, InFlightResource};
 use rust_jsc::{JSArray, JSContext, JSError, JSObject, JSResult, JSTypedArray, JSValue};
 use std::str::FromStr;
 
@@ -87,7 +87,10 @@ impl FetchResponseExt<Self> for HttpResponse {
                     .expect("DecodedBodyStream class not found");
 
                 let body_object = decoded_stream_class
-                    .object::<StreamDecoder>(ctx, Some(Box::new(stream_decoder)));
+                    .object::<InFlightResource<StreamDecoder>>(
+                        ctx,
+                        Some(InFlightResource::ready(stream_decoder)),
+                    );
                 value.set_property("body", &body_object, Default::default())?;
             }
             ResponseBody::EncodedStream(stream_encoder) => {
@@ -97,7 +100,7 @@ impl FetchResponseExt<Self> for HttpResponse {
                     .expect("EncodedBodyStream class not found");
 
                 let body_object = encoded_stream_class
-                    .object::<StreamEncoder>(ctx, Some(Box::new(stream_encoder)));
+                    .object::<StreamEncoder>(ctx, Some(stream_encoder));
                 value.set_property("body", &body_object, Default::default())?;
             }
             _ => {}

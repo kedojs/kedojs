@@ -5,7 +5,9 @@ use kedo_core::{define_exports, downcast_state, enqueue_job, native_job};
 use kedo_macros::js_class;
 use kedo_std::{FetchClient, FetchError, HttpRequest};
 use kedo_utils::{downcast_ref, js_error, js_undefined};
-use rust_jsc::{callback, JSContext, JSError, JSObject, JSResult, JSValue};
+use rust_jsc::{
+    callback, JSContext, JSError, JSObject, JSResult, JSValue, ProtectedObject,
+};
 
 #[js_class(
     resource = FetchClient,
@@ -21,9 +23,7 @@ fn op_new_fetch_client(ctx: JSContext, _: JSObject, _: JSObject) -> JSResult<JSV
         .get(FetchClientResource::CLASS_NAME)
         .expect("FetchClient class not found");
 
-    let object = class.object(&ctx, Some(Box::new(fetch_client)));
-    object.protect();
-    Ok(object.into())
+    Ok(class.object::<FetchClient>(&ctx, Some(fetch_client)).into())
 }
 
 /// [Op:InternalFetch]
@@ -100,8 +100,6 @@ fn op_internal_fetch(
                     callback.call(None, &[err_value.into()])?;
                 }
             }
-
-            callback.unprotect();
             Ok(())
         })
     });

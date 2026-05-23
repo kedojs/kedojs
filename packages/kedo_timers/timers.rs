@@ -1,4 +1,4 @@
-use kedo_core::{downcast_state, JsProctectedCallable};
+use kedo_core::{downcast_state, ProtectedCallable};
 use kedo_utils::define_globals;
 use rust_jsc::{callback, JSContext, JSFunction, JSObject, JSResult, JSValue};
 use tokio::time::Duration;
@@ -18,11 +18,10 @@ impl Timer {
         let function = JSFunction::from(function);
         let timeout = args[1].as_number()? as u64;
         let args = args[2..].to_vec();
-        function.protect();
         let id = state.timers().add_timer(
             Duration::from_millis(timeout),
             kedo_std::TimerType::Timeout,
-            JsProctectedCallable::new(function, args),
+            ProtectedCallable::new(function, args),
             None,
         );
         Ok(JSValue::number(&ctx, id as f64))
@@ -40,11 +39,10 @@ impl Timer {
         let function = JSFunction::from(function);
         let timeout = args[1].as_number()? as u64;
         let args = args[2..].to_vec();
-        function.protect();
         let id = state.timers().add_timer(
             Duration::from_millis(timeout),
             kedo_std::TimerType::Interval,
-            JsProctectedCallable::new(function, args),
+            ProtectedCallable::new(function, args),
             None,
         );
         Ok(JSValue::number(&ctx, id as f64))

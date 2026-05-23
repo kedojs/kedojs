@@ -1,9 +1,9 @@
 use crate::{
-    callback::JsProctectedCallable, class_table::ClassTable, modules::CoreModuleLoader,
+    callback::ProtectedCallable, class_table::ClassTable, modules::CoreModuleLoader,
     proto_table::ProtoTable, AsyncJobQueue,
 };
 use kedo_std::TimerQueue;
-use kedo_utils::ManuallyDropClone;
+use rust_jsc::PrivateDataRef;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[macro_export]
@@ -16,7 +16,7 @@ macro_rules! enqueue_job {
 pub struct CoreState {
     job_queue: Arc<RefCell<AsyncJobQueue>>,
     module_loader: Rc<RefCell<CoreModuleLoader>>,
-    timer_queue: Arc<TimerQueue<JsProctectedCallable>>,
+    timer_queue: Arc<TimerQueue<ProtectedCallable>>,
     class_manager: Arc<ClassTable>,
     proto_manager: Arc<ProtoTable>,
 }
@@ -36,7 +36,7 @@ impl Clone for CoreState {
 impl CoreState {
     pub fn new(
         job_queue: AsyncJobQueue,
-        timer_queue: TimerQueue<JsProctectedCallable>,
+        timer_queue: TimerQueue<ProtectedCallable>,
         manager: ClassTable,
         proto: ProtoTable,
         module_loader: CoreModuleLoader,
@@ -50,7 +50,7 @@ impl CoreState {
         }
     }
 
-    pub fn timers(&self) -> &TimerQueue<JsProctectedCallable> {
+    pub fn timers(&self) -> &TimerQueue<ProtectedCallable> {
         &self.timer_queue
     }
 
@@ -73,9 +73,8 @@ impl CoreState {
 
 pub fn downcast_state(
     context: &rust_jsc::JSContext,
-) -> ManuallyDropClone<Box<CoreState>> {
-    let state = context
-        .get_shared_data::<CoreState>()
-        .expect("state not found");
-    ManuallyDropClone::new(state)
+) -> PrivateDataRef<'_, Box<CoreState>> {
+    context
+        .get_shared_data::<Box<CoreState>>()
+        .expect("state not found")
 }

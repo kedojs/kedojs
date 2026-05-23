@@ -1,0 +1,8 @@
+target/
+local/
+.git
+.vscode
+.build
+perf.data
+perf.data.old
+flamegraph.svg

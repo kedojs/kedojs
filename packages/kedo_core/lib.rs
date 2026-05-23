@@ -18,7 +18,7 @@ pub use modules::ModuleImportMetaFn;
 pub use modules::ModuleLoader;
 pub use modules::ModuleSource;
 
-pub use callback::JsProctectedCallable;
+pub use callback::{JsProctectedCallable, ProtectedCallable};
 // state
 pub use class_table::ClassTable;
 pub use proto_table::ProtoTable;

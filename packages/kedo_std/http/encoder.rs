@@ -171,64 +171,56 @@ impl Stream for StreamEncoder {
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = std::pin::Pin::into_inner(self);
 
-        loop {
-            break match this.inner {
-                Inner::Gzip(ref mut decoder) => {
-                    match ready!(Pin::new(decoder).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk.freeze()),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
+        match this.inner {
+            Inner::Gzip(ref mut decoder) => match ready!(Pin::new(decoder).poll_next(cx))
+            {
+                Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
+                    hyper::body::Frame::data(chunk.freeze()),
+                ))),
+                Some(Err(e)) => std::task::Poll::Ready(Some(Err(FetchError::from(e)))),
+                None => std::task::Poll::Ready(None),
+            },
+            Inner::Brotli(ref mut decoder) => {
+                match ready!(Pin::new(decoder).poll_next(cx)) {
+                    Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
+                        hyper::body::Frame::data(chunk.freeze()),
+                    ))),
+                    Some(Err(e)) => {
+                        std::task::Poll::Ready(Some(Err(FetchError::from(e))))
                     }
+                    None => std::task::Poll::Ready(None),
                 }
-                Inner::Brotli(ref mut decoder) => {
-                    match ready!(Pin::new(decoder).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk.freeze()),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
+            }
+            Inner::Zstd(ref mut decoder) => match ready!(Pin::new(decoder).poll_next(cx))
+            {
+                Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
+                    hyper::body::Frame::data(chunk.freeze()),
+                ))),
+                Some(Err(e)) => std::task::Poll::Ready(Some(Err(FetchError::from(e)))),
+                None => std::task::Poll::Ready(None),
+            },
+            Inner::Deflate(ref mut decoder) => {
+                match ready!(Pin::new(decoder).poll_next(cx)) {
+                    Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
+                        hyper::body::Frame::data(chunk.freeze()),
+                    ))),
+                    Some(Err(e)) => {
+                        std::task::Poll::Ready(Some(Err(FetchError::from(e))))
                     }
+                    None => std::task::Poll::Ready(None),
                 }
-                Inner::Zstd(ref mut decoder) => {
-                    match ready!(Pin::new(decoder).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk.freeze()),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
+            }
+            Inner::Plain(ref mut stream) => {
+                match ready!(Pin::new(stream).poll_next(cx)) {
+                    Some(Ok(chunk)) => {
+                        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
                     }
-                }
-                Inner::Deflate(ref mut decoder) => {
-                    match ready!(Pin::new(decoder).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk.freeze()),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
+                    Some(Err(e)) => {
+                        std::task::Poll::Ready(Some(Err(FetchError::from(e))))
                     }
+                    None => std::task::Poll::Ready(None),
                 }
-                Inner::Plain(ref mut stream) => {
-                    match ready!(Pin::new(stream).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
-                    }
-                }
-            };
+            }
         }
     }
 

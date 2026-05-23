@@ -94,13 +94,9 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
     } else {
         quote! {}
     };
-    // Generate finalizer implementation
-    let finalizer_impl = if !has_finalizer {
+    let finalizer_setter = if has_finalizer {
         quote! {
-            #[rust_jsc::finalize]
-            fn #finalizer_name(data_ptr: rust_jsc::PrivateData) {
-                kedo_utils::drop_ptr::<#resource_type>(data_ptr);
-            }
+            .set_finalize(Some(#finalizer_name))
         }
     } else {
         quote! {}
@@ -116,7 +112,7 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
                 ctx: &rust_jsc::JSContext,
             ) -> Result<(), rust_jsc::class::ClassError> {
                 let class = manager.get(Self::CLASS_NAME)
-                    .ok_or_else(|| rust_jsc::class::ClassError::RetainFailed)?;
+                    .ok_or(rust_jsc::class::ClassError::CreateFailed)?;
                 let template_object = class.object::<#resource_type>(ctx, None);
                 proto_manager.insert(Self::PROTO_NAME.to_string(), template_object);
                 Ok(())
@@ -173,17 +169,15 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
        impl #impl_generics #struct_name #ty_generics #where_clause {
             pub const CLASS_NAME: &'static str = stringify!(#struct_name);
 
-            #finalizer_impl
-
             #constructor_impl
 
             pub fn init_class(manager: &mut kedo_core::ClassTable) -> Result<(), rust_jsc::class::ClassError> {
                 let builder = rust_jsc::JSClass::builder(Self::CLASS_NAME)
                     .call_as_constructor(Some(#path_constructor))
-                    .set_finalize(Some(#path_finalizer))
+                    #finalizer_setter
                     .set_attributes(rust_jsc::JSClassAttribute::NoAutomaticPrototype.into());
 
-                let class = builder.build()?;
+                let class = builder.build::<#resource_type>()?;
                 manager.insert(class);
                 Ok(())
             }

@@ -42,7 +42,7 @@ pub fn encoding_decode_utf8_once(
         None => return Err(JSError::new_typ(&ctx, "Missing Buffer argument")?),
     };
     let bytes_data = JSArrayBuffer::from_object(data_arg.as_object()?);
-    let bytes = bytes_data.bytes()?;
+    let bytes = bytes_data.as_vec()?;
 
     let ignore_bom = args
         .get(1)
@@ -57,7 +57,7 @@ pub fn encoding_decode_utf8_once(
     {
         &bytes[3..]
     } else {
-        bytes
+        bytes.as_slice()
     };
 
     let string = match JSString::try_from(buffer) {
@@ -81,7 +81,7 @@ pub fn encoding_decode_once(
     };
 
     let bytes_data = JSArrayBuffer::from_object(data_arg.as_object()?);
-    let bytes = bytes_data.bytes()?;
+    let bytes = bytes_data.as_vec()?;
 
     let label = match args.get(1) {
         Some(arg) => arg.as_string()?.to_string(),
@@ -120,7 +120,7 @@ pub fn encoding_decode_once(
 
     if fatal {
         let (result, _, written) =
-            decoder.decode_to_utf16_without_replacement(bytes, &mut output, true);
+            decoder.decode_to_utf16_without_replacement(&bytes, &mut output, true);
         match result {
             DecoderResult::InputEmpty => {
                 return Ok(JSValue::string(
@@ -136,7 +136,7 @@ pub fn encoding_decode_once(
             }
         }
     } else {
-        let (result, _, written, _) = decoder.decode_to_utf16(bytes, &mut output, true);
+        let (result, _, written, _) = decoder.decode_to_utf16(&bytes, &mut output, true);
         match result {
             CoderResult::InputEmpty => {
                 return Ok(JSValue::string(
@@ -176,7 +176,7 @@ pub fn encoding_decode(
         .unwrap_or(false);
     let bytes_data = JSArrayBuffer::from_object(data_arg.as_object()?);
     let fatal = text_decoder.fatal;
-    let bytes = bytes_data.bytes()?;
+    let bytes = bytes_data.as_vec()?;
     let max_buffer_length =
         match text_decoder.decoder.max_utf16_buffer_length(bytes.len()) {
             Some(len) => len,
@@ -187,7 +187,7 @@ pub fn encoding_decode(
     if fatal {
         let (result, _, written) = text_decoder
             .decoder
-            .decode_to_utf16_without_replacement(bytes, &mut output, !stream);
+            .decode_to_utf16_without_replacement(&bytes, &mut output, !stream);
         match result {
             DecoderResult::InputEmpty => {
                 return Ok(JSValue::string(
@@ -206,7 +206,7 @@ pub fn encoding_decode(
         let (result, _, written, _) =
             text_decoder
                 .decoder
-                .decode_to_utf16(bytes, &mut output, !stream);
+                .decode_to_utf16(&bytes, &mut output, !stream);
         match result {
             CoderResult::InputEmpty => {
                 return Ok(JSValue::string(
@@ -228,7 +228,7 @@ pub fn encoding_encode(
     _this: JSObject,
     input: JSValue,
 ) -> JSResult<JSValue> {
-    JSValue::uft8_encode(&ctx, input)
+    JSValue::utf8_encode(&ctx, input)
 }
 
 pub struct TextEncodingModule;

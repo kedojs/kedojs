@@ -1,9 +1,9 @@
 use kedo_core::{downcast_state, ClassTable, ProtoTable};
-use kedo_utils::{downcast_ref, drop_ptr, map_err_from_option};
+use kedo_utils::{downcast_ref, map_err_from_option};
 use rust_jsc::{
-    callback, class::ClassError, constructor, finalize, has_instance, JSClass,
-    JSClassAttribute, JSContext, JSError, JSFunction, JSObject, JSResult, JSValue,
-    PrivateData, PropertyDescriptorBuilder,
+    callback, class::ClassError, constructor, has_instance, JSClass, JSClassAttribute,
+    JSContext, JSError, JSFunction, JSObject, JSResult, JSValue,
+    PropertyDescriptorBuilder,
 };
 use url::{ParseError, Url};
 
@@ -157,10 +157,9 @@ impl UrlRecord {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
             .call_as_constructor(Some(Self::constructor))
-            .set_finalize(Some(Self::finalize))
             .has_instance(Some(Self::has_instance))
             .set_attributes(JSClassAttribute::NoAutomaticPrototype.into())
-            .build()?;
+            .build::<ParsedUrl>()?;
 
         manaager.insert(class);
         Ok(())
@@ -170,13 +169,6 @@ impl UrlRecord {
         let state = downcast_state(ctx);
         let class = state.classes().get(Self::CLASS_NAME).unwrap();
         object.is_object_of_class(class)
-    }
-
-    /// finalize is called when the object is being garbage collected.
-    /// This is the place to clean up any resources that the object may hold.
-    #[finalize]
-    fn finalize(data_ptr: PrivateData) {
-        drop_ptr::<ParsedUrl>(data_ptr);
     }
 
     #[has_instance]
@@ -326,7 +318,7 @@ impl UrlRecord {
         let url: Url = parse_url(&ctx, args)?;
         let state = downcast_state(&ctx);
         let class = state.classes().get(UrlRecord::CLASS_NAME).unwrap();
-        let object = class.object::<ParsedUrl>(&ctx, Some(Box::new(ParsedUrl(url))));
+        let object = class.object::<ParsedUrl>(&ctx, Some(ParsedUrl(url)));
         object.set_prototype(&constructor);
         Ok(object.into())
     }

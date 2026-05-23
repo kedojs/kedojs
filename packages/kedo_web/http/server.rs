@@ -11,10 +11,12 @@ use kedo_std::{
     HttpResponseChannel, HttpServer, HttpServerBuilder, HttpSocketAddr, StreamError,
     UnboundedBufferChannelReader,
 };
-use kedo_utils::{downcast_ref, js_error, js_error_typ, js_undefined};
+use kedo_utils::{
+    downcast_ref, js_error, js_error_typ, js_undefined, InFlightResource, OneShotResource,
+};
 use rust_jsc::{
-    callback, class::ClassError, constructor, finalize, JSClass, JSClassAttribute,
-    JSContext, JSError, JSFunction, JSObject, JSResult, JSValue, PrivateData,
+    callback, class::ClassError, constructor, JSClass, JSClassAttribute, JSContext,
+    JSError, JSFunction, JSObject, JSResult, JSValue, ProtectedObject,
 };
 use std::{
     net::{SocketAddr, ToSocketAddrs},
@@ -44,7 +46,6 @@ impl ServerOptions {
             .and_then(|v| v.as_string())
             .ok()
             .map(|s| s.to_string());
-
         let mut parsed_hostname = match (hostname.clone(), port).to_socket_addrs() {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -94,7 +95,15 @@ fn op_read_request_event(
     let state = downcast_state(&ctx);
     let reader = downcast_ref::<UnboundedBufferChannelReader<HttpRequestEvent>>(&reader);
     let event = match reader {
-        Some(mut reader) => reader.try_read(),
+        Some(mut reader) => match reader.ready_mut() {
+            Ok(reader) => reader.try_read(),
+            Err(_) => {
+                return Err(js_error_typ!(
+                    &ctx,
+                    "[Op:ReadRequestEvent] Reader operation already in flight"
+                ))
+            }
+        },
         None => {
             return Err(js_error_typ!(
                 &ctx,
@@ -156,12 +165,23 @@ fn op_read_async_request_event(
             }
         };
 
-    callback.protect();
+    let callback = ProtectedObject::new(callback);
+    let reader_object = ProtectedObject::new(reader_object);
 
     enqueue_job!(state, async move {
         let event = reader.read().await;
 
         native_job!("op_read_async_request_event", move |ctx| {
+            let Some(mut reader_resource) = reader_object
+                .get_private_data_mut::<InFlightResource<UnboundedBufferChannelReader<RequestEvent>>>()
+            else {
+                let error = js_error_typ!(ctx, "[Op:ReadRequestEvent] Reader resource missing");
+                callback.call(None, &[error.into()])?;
+                return Ok(());
+            };
+            reader_resource.restore_ready(reader);
+            drop(reader_resource);
+
             let state = downcast_state(&ctx);
             let classes = state.classes();
             let mut event = match event {
@@ -178,7 +198,6 @@ fn op_read_async_request_event(
                     _ => {
                         let _ = callback
                             .call(None, &[js_error!(ctx, format!("{}", err)).into()])?;
-                        callback.unprotect();
                         return Ok(());
                     }
                 },
@@ -198,7 +217,6 @@ fn op_read_async_request_event(
             object.set_property("request", &request_object, Default::default())?;
             object.set_property("sender", &sender_object, Default::default())?;
             let _ = callback.call(None, &[js_undefined!(&ctx), object.into()])?;
-            callback.unprotect();
             Ok(())
         })
     });
@@ -242,7 +260,7 @@ fn op_internal_start_server(
     options_args: JSValue,
     callback: JSObject,
 ) -> JSResult<JSValue> {
-    callback.protect();
+    let callback = ProtectedObject::new(callback);
     let options = ServerOptions::from_value(&options_args, &ctx)?;
     let signal = options_args.as_object()?.get_property("signal")?;
     let mut internal_signal = None;
@@ -366,19 +384,11 @@ impl RequestEventResource {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
             .call_as_constructor(Some(Self::constructor))
-            .set_finalize(Some(Self::finalize))
             .set_attributes(JSClassAttribute::NoAutomaticPrototype.into())
-            .build()?;
+            .build::<OneShotResource<RequestEventSender>>()?;
 
         manaager.insert(class);
         Ok(())
-    }
-
-    /// finalize is called when the object is being garbage collected.
-    /// This is the place to clean up any resources that the object may hold.
-    #[finalize]
-    fn finalize(_: PrivateData) {
-        // Any necessary cleanup can be implemented here
     }
 
     #[constructor]
@@ -418,10 +428,11 @@ fn op_send_event_response(
         None => {
             return Err(js_error_typ!(
                 &ctx,
-                "[Op:SendResponse] Invalid resource object"
+                "[Op:SendResponse] Response sender already consumed"
             ))
         }
     };
+    drop(sender_resource);
 
     let _ = http_sender.send(http_response);
     Ok(JSValue::undefined(&ctx))

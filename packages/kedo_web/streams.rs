@@ -8,9 +8,9 @@ use kedo_std::{
 use kedo_utils::{downcast_ref, js_error, js_error_typ, js_undefined};
 use rust_jsc::{
     callback, constructor, JSContext, JSError, JSObject, JSResult, JSTypedArray, JSValue,
+    ProtectedObject,
 };
 use std::mem::ManuallyDrop;
-use std::vec;
 
 /// | ---------------------- Bounded Stream Resource ---------------------- |
 /// |                                                                       |
@@ -42,15 +42,14 @@ fn stream_reource_constructor(
         .expect("ReadableStreamResource class not found");
 
     let stream = BoundedBufferChannel::new(high_water_mark as usize);
-    let object =
-        class.object::<BoundedBufferChannel<Vec<u8>>>(&ctx, Some(Box::new(stream)));
+    let object = class.object::<BoundedBufferChannel<Vec<u8>>>(&ctx, Some(stream));
 
     object.set_prototype(&constructor);
     Ok(object.into())
 }
 
 #[js_class(
-    resource = BoundedBufferChannelReader<Vec<u8>>,
+    resource = InFlightResource<BoundedBufferChannelReader<Vec<u8>>>,
 )]
 pub struct ReadableStreamResourceReader {}
 

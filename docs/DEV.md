@@ -1,0 +1,4 @@
+### Requirements
+
+- libssl-dev
+- gcc

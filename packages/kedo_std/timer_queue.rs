@@ -133,8 +133,6 @@ where
         // this will cause the event loop to keep polling the timer until it is removed
         let callable = match self.callback_map.borrow_mut().remove(id) {
             Some(callback) => {
-                // Todo: we need to unprotect the callback after calling it
-                // callback.callable.unprotect();
                 self.ref_count.set(self.ref_count.get() - 1);
                 Some(callback)
             }
@@ -188,8 +186,6 @@ where
                     if let Some(callback) =
                         self.callback_map.borrow_mut().remove(&timer.id)
                     {
-                        // Todo: we need to unprotect the callback after calling it
-                        // callback.callable.unprotect();
                         tasks.push(callback);
                         // if timer is not non-blocking, decrement the ref_counter
                         if !timer.non_blocking {

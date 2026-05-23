@@ -1,10 +1,9 @@
 use encoding_rs::Decoder;
 use encoding_rs::Encoding;
 use kedo_core::{downcast_state, ClassTable, ProtoTable};
-use kedo_utils::drop_ptr;
 use rust_jsc::{
-    class::ClassError, constructor, finalize, JSClass, JSClassAttribute, JSContext,
-    JSError, JSObject, JSResult, JSValue, PrivateData,
+    class::ClassError, constructor, JSClass, JSClassAttribute, JSContext, JSError,
+    JSObject, JSResult, JSValue,
 };
 
 pub struct InnerTextDecoder {
@@ -62,19 +61,11 @@ impl EncodingTextDecoder {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
             .call_as_constructor(Some(Self::constructor))
-            .set_finalize(Some(Self::finalize))
             .set_attributes(JSClassAttribute::NoAutomaticPrototype.into())
-            .build()?;
+            .build::<InnerTextDecoder>()?;
 
         manaager.insert(class);
         Ok(())
-    }
-
-    /// finalize is called when the object is being garbage collected.
-    /// This is the place to clean up any resources that the object may hold.
-    #[finalize]
-    fn finalize(data_ptr: PrivateData) {
-        drop_ptr::<InnerTextDecoder>(data_ptr);
     }
 
     #[constructor]
@@ -113,8 +104,7 @@ impl EncodingTextDecoder {
         };
 
         let inner_decoder = InnerTextDecoder::new(decoder, fatal, ignore_bom);
-        let object =
-            class.object::<InnerTextDecoder>(&ctx, Some(Box::new(inner_decoder)));
+        let object = class.object::<InnerTextDecoder>(&ctx, Some(inner_decoder));
         object.set_prototype(&constructor);
         Ok(object.into())
     }

@@ -8,7 +8,7 @@ use kedo_std::{
     IncomingBodyStream, RequestBody, RequestRedirect, StreamDecoder,
     UnboundedBufferChannel,
 };
-use kedo_utils::downcast_ref;
+use kedo_utils::{downcast_ref, InFlightResource};
 use rust_jsc::{
     callback, JSArray, JSContext, JSError, JSObject, JSResult, JSTypedArray, JSValue,
 };
@@ -115,8 +115,10 @@ impl RequestBodyExt for RequestBody {
                     .get(DecodedStreamResource::CLASS_NAME)
                     .expect("DecodedStreamResource class not found");
 
-                let body_object =
-                    class.object::<StreamDecoder>(ctx, Some(Box::new(stream)));
+                let body_object = class.object::<InFlightResource<StreamDecoder>>(
+                    ctx,
+                    Some(InFlightResource::ready(stream)),
+                );
                 Ok(Some(body_object))
             }
             RequestBody::Stream(None) => Ok(None),

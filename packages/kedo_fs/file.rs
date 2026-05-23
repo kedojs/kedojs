@@ -1,6 +1,8 @@
 use kedo_core::{define_exports, downcast_state, enqueue_job, native_job, ModuleSource};
 use kedo_utils::{js_error, js_undefined};
-use rust_jsc::{callback, JSArray, JSContext, JSError, JSObject, JSResult, JSValue};
+use rust_jsc::{
+    callback, JSArray, JSContext, JSError, JSObject, JSResult, JSValue, ProtectedObject,
+};
 
 use crate::std::StdFileSystem;
 
@@ -110,7 +112,7 @@ fn op_fs_read_file(
     path: String,
     callbak: JSObject,
 ) -> JSResult<JSValue> {
-    callbak.protect();
+    let callbak = ProtectedObject::new(callbak);
 
     let state = downcast_state(&ctx);
     enqueue_job!(state, async move {
@@ -126,8 +128,6 @@ fn op_fs_read_file(
                     callbak.call(None, &[error.into()])?;
                 }
             }
-
-            callbak.unprotect();
             Ok(())
         })
     });
@@ -144,7 +144,7 @@ fn op_fs_remove(
     recursive: bool,
     callback: JSObject,
 ) -> JSResult<JSValue> {
-    callback.protect();
+    let callback = ProtectedObject::new(callback);
 
     let state = downcast_state(&ctx);
     enqueue_job!(state, async move {
@@ -158,7 +158,6 @@ fn op_fs_remove(
                 }
             };
 
-            callback.unprotect();
             Ok(())
         })
     });
@@ -174,7 +173,7 @@ fn op_fs_read_dir(
     path: String,
     callback: JSObject,
 ) -> JSResult<JSValue> {
-    callback.protect();
+    let callback = ProtectedObject::new(callback);
 
     let state = downcast_state(&ctx);
     enqueue_job!(state, async move {
@@ -196,7 +195,6 @@ fn op_fs_read_dir(
                 }
             }
 
-            callback.unprotect();
             Ok(())
         })
     });
@@ -213,7 +211,7 @@ fn op_fs_write_file(
     data: String,
     callback: JSObject,
 ) -> JSResult<JSValue> {
-    callback.protect();
+    let callback = ProtectedObject::new(callback);
 
     let state = downcast_state(&ctx);
     enqueue_job!(state, async move {
@@ -227,7 +225,6 @@ fn op_fs_write_file(
                 }
             };
 
-            callback.unprotect();
             Ok(())
         })
     });
