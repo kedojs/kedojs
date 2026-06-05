@@ -1,9 +1,9 @@
 use kedo_core::{downcast_state, ClassTable, ProtoTable};
-use kedo_utils::{downcast_ref, drop_ptr, map_err_from_option};
+use kedo_utils::{downcast_ref, downcast_ref_mut, map_err_from_option};
 use rust_jsc::{
-    callback, class::ClassError, constructor, finalize, has_instance, JSClass,
+    callback, class::ClassError, constructor, has_instance, JSClass,
     JSClassAttribute, JSContext, JSError, JSFunction, JSObject, JSResult, JSValue,
-    PrivateData, PropertyDescriptorBuilder,
+    PropertyDescriptorBuilder,
 };
 use url::{ParseError, Url};
 
@@ -128,7 +128,7 @@ impl UrlRecord {
         ctx: &JSContext,
     ) -> Result<(), ClassError> {
         let class = manager
-            .get(UrlRecord::CLASS_NAME)
+            .get::<UrlRecord>()
             .expect("UrlRecord class not found");
 
         let template_object = class.object::<ParsedUrl>(ctx, None);
@@ -157,26 +157,18 @@ impl UrlRecord {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
             .call_as_constructor(Some(Self::constructor))
-            .set_finalize(Some(Self::finalize))
             .has_instance(Some(Self::has_instance))
             .set_attributes(JSClassAttribute::NoAutomaticPrototype.into())
-            .build()?;
+            .build::<ParsedUrl>()?;
 
-        manaager.insert(class);
+        manaager.insert::<Self>(class);
         Ok(())
     }
 
     pub fn is(ctx: &JSContext, object: &JSObject) -> JSResult<bool> {
         let state = downcast_state(ctx);
-        let class = state.classes().get(Self::CLASS_NAME).unwrap();
+        let class = state.classes().get::<Self>().unwrap();
         object.is_object_of_class(class)
-    }
-
-    /// finalize is called when the object is being garbage collected.
-    /// This is the place to clean up any resources that the object may hold.
-    #[finalize]
-    fn finalize(data_ptr: PrivateData) {
-        drop_ptr::<ParsedUrl>(data_ptr);
     }
 
     #[has_instance]
@@ -257,7 +249,8 @@ impl UrlRecord {
         this: JSObject,
         args: &[JSValue],
     ) -> JSResult<JSValue> {
-        let mut parsed_url = downcast_ref::<ParsedUrl>(&this).unwrap();
+        // SAFETY: URL set operations require &mut self.
+        let parsed_url = unsafe { downcast_ref_mut::<ParsedUrl>(&this) }.unwrap();
         let key = match args.get(0) {
             Some(value) => value.as_string()?.to_string(),
             None => return Err(JSError::new_typ(&ctx, "Invalid argument")?),
@@ -325,8 +318,8 @@ impl UrlRecord {
     ) -> JSResult<JSValue> {
         let url: Url = parse_url(&ctx, args)?;
         let state = downcast_state(&ctx);
-        let class = state.classes().get(UrlRecord::CLASS_NAME).unwrap();
-        let object = class.object::<ParsedUrl>(&ctx, Some(Box::new(ParsedUrl(url))));
+        let class = state.classes().get::<UrlRecord>().unwrap();
+        let object = class.object::<ParsedUrl>(&ctx, Some(ParsedUrl(url)));
         object.set_prototype(&constructor);
         Ok(object.into())
     }

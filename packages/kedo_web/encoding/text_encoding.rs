@@ -1,7 +1,7 @@
 use super::text_decoder_inner::InnerTextDecoder;
 use encoding_rs::{CoderResult, DecoderResult, Encoding};
 use kedo_core::define_exports;
-use kedo_utils::downcast_ref;
+use kedo_utils::{downcast_ref_mut};
 use rust_jsc::{
     callback, JSArrayBuffer, JSContext, JSError, JSObject, JSResult, JSString, JSValue,
 };
@@ -162,7 +162,8 @@ pub fn encoding_decode(
         Some(arg) => arg.as_object()?,
         None => return Err(JSError::new_typ(&ctx, "Missing Decoder argument")?),
     };
-    let mut text_decoder = match downcast_ref::<InnerTextDecoder>(&decoder_arg) {
+    // SAFETY: Decoder methods require &mut self.
+    let text_decoder = match unsafe { downcast_ref_mut::<InnerTextDecoder>(&decoder_arg) } {
         Some(decoder) => decoder,
         None => return Err(JSError::new_typ(&ctx, "Invalid Decoder object")?),
     };
@@ -228,7 +229,7 @@ pub fn encoding_encode(
     _this: JSObject,
     input: JSValue,
 ) -> JSResult<JSValue> {
-    JSValue::uft8_encode(&ctx, input)
+    JSValue::utf8_encode(&ctx, input)
 }
 
 pub struct TextEncodingModule;

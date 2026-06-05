@@ -1,10 +1,18 @@
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use std::any::TypeId;
 
-use rust_jsc::{JSClass, JSContext};
+use rust_jsc::JSClass;
 
-#[derive(Default)]
 pub struct ClassTable {
-    pub classes: HashMap<String, JSClass>,
+    pub classes: FxHashMap<TypeId, JSClass>,
+}
+
+impl Default for ClassTable {
+    fn default() -> Self {
+        Self {
+            classes: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+        }
+    }
 }
 
 impl ClassTable {
@@ -12,20 +20,20 @@ impl ClassTable {
         Self::default()
     }
 
-    pub fn insert(&mut self, class: JSClass) {
-        self.classes.insert(class.name().to_string(), class);
+    pub fn insert<T: 'static>(&mut self, class: JSClass) {
+        self.classes.insert(TypeId::of::<T>(), class);
     }
 
-    pub fn get(&self, name: &str) -> Option<&JSClass> {
-        self.classes.get(name)
+    pub fn get<T: 'static>(&self) -> Option<&JSClass> {
+        self.classes.get(&TypeId::of::<T>())
     }
 
-    pub fn remove(&mut self, name: &str) -> Option<JSClass> {
-        self.classes.remove(name)
+    pub fn remove<T: 'static>(&mut self) -> Option<JSClass> {
+        self.classes.remove(&TypeId::of::<T>())
     }
 
-    pub fn contains(&self, name: &str) -> bool {
-        self.classes.contains_key(name)
+    pub fn contains<T: 'static>(&self) -> bool {
+        self.classes.contains_key(&TypeId::of::<T>())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &JSClass> {
@@ -46,15 +54,5 @@ impl ClassTable {
 
     pub fn is_empty(&self) -> bool {
         self.classes.is_empty()
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &String> {
-        self.classes.keys()
-    }
-
-    pub fn register(&mut self, ctx: &JSContext) {
-        for class in self.classes.values() {
-            class.register(ctx).unwrap();
-        }
     }
 }

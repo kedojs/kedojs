@@ -3,7 +3,6 @@ use crate::{
     proto_table::ProtoTable, AsyncJobQueue,
 };
 use kedo_std::TimerQueue;
-use kedo_utils::ManuallyDropClone;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[macro_export]
@@ -71,11 +70,9 @@ impl CoreState {
     }
 }
 
-pub fn downcast_state(
-    context: &rust_jsc::JSContext,
-) -> ManuallyDropClone<Box<CoreState>> {
+pub fn downcast_state(context: &rust_jsc::JSContext) -> &CoreState {
     let state = context
         .get_shared_data::<CoreState>()
         .expect("state not found");
-    ManuallyDropClone::new(state)
+    state
 }

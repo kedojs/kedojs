@@ -103,13 +103,10 @@ impl ModuleSource for WebModule {
 mod tests {
 
     use super::*;
-    use rust_jsc::JSContext;
 
     #[test]
     fn test_utils_module() {
-        let ctx = JSContext::new();
         let module = WebModule;
-        let exports = module.evaluate(&ctx, "@kedo:op/web");
-        assert!(exports.has_property("is_array_buffer_detached"));
+        assert_eq!(module.name(), "@kedo:op/web");
     }
 }

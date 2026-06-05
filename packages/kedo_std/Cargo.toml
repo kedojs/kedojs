@@ -24,3 +24,15 @@ bytes.workspace = true
 tokio-util.workspace = true
 async-compression.workspace = true
 tokio-native-tls.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[[bench]]
+name = "channel_bench"
+harness = false
+
+[[bench]]
+name = "timer_bench"
+harness = false

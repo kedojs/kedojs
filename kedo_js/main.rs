@@ -43,6 +43,7 @@ fn main() {
 
     manager.add_external_module("@kedo:op/web".to_string());
     manager.add_external_module("@kedo:op/fs".to_string());
+    manager.add_external_module("@kedo:test/runner".to_string());
     manager.add_entry("index.ts".to_string());
 
     let entries = manager.get_entries().clone();

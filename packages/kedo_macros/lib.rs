@@ -52,7 +52,6 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Find existing impl block and custom implementations
     let has_constructor = args.constructor.is_some();
-    let has_finalizer = args.finalizer.is_some();
 
     let struct_name = &input.ident;
     let generics = &input.generics;
@@ -63,10 +62,7 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
         let ident = format_ident!("constructor");
         return ident;
     });
-    let finalizer_name = args.finalizer.unwrap_or_else(|| {
-        let ident = format_ident!("finalizer");
-        return ident;
-    });
+    let finalizer_name = args.finalizer;
 
     // Generate implementations
     let constructor_impl = if !has_constructor {
@@ -78,7 +74,7 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
                 _args: &[rust_jsc::JSValue]
             ) -> rust_jsc::JSResult<rust_jsc::JSValue> {
                 let state = kedo_core::downcast_state(&ctx);
-                let class = match state.classes().get(#struct_name::CLASS_NAME) {
+                let class = match state.classes().get::<#struct_name>() {
                     Some(class) => class,
                     None => return Err(rust_jsc::JSError::new_typ(
                         &ctx,
@@ -94,18 +90,6 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
     } else {
         quote! {}
     };
-    // Generate finalizer implementation
-    let finalizer_impl = if !has_finalizer {
-        quote! {
-            #[rust_jsc::finalize]
-            fn #finalizer_name(data_ptr: rust_jsc::PrivateData) {
-                kedo_utils::drop_ptr::<#resource_type>(data_ptr);
-            }
-        }
-    } else {
-        quote! {}
-    };
-
     let proto_impl = if let Some(proto_name) = args.proto {
         quote! {
             pub const PROTO_NAME: &'static str = #proto_name;
@@ -115,7 +99,7 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
                 manager: &mut kedo_core::ClassTable,
                 ctx: &rust_jsc::JSContext,
             ) -> Result<(), rust_jsc::class::ClassError> {
-                let class = manager.get(Self::CLASS_NAME)
+                let class = manager.get::<Self>()
                     .ok_or_else(|| rust_jsc::class::ClassError::RetainFailed)?;
                 let template_object = class.object::<#resource_type>(ctx, None);
                 proto_manager.insert(Self::PROTO_NAME.to_string(), template_object);
@@ -147,10 +131,10 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
         quote! { #constructor_name }
     };
     // Generate the final path for finalizer wiht the struct name
-    let path_finalizer = if !has_finalizer {
-        quote! { #struct_name::#finalizer_name }
+    let set_finalize = if let Some(finalizer_name) = &finalizer_name {
+        quote! { .set_finalize(Some(#finalizer_name)) }
     } else {
-        quote! { #finalizer_name }
+        quote! {}
     };
 
     // let attrs = &input.attrs;
@@ -173,18 +157,16 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
        impl #impl_generics #struct_name #ty_generics #where_clause {
             pub const CLASS_NAME: &'static str = stringify!(#struct_name);
 
-            #finalizer_impl
-
             #constructor_impl
 
             pub fn init_class(manager: &mut kedo_core::ClassTable) -> Result<(), rust_jsc::class::ClassError> {
                 let builder = rust_jsc::JSClass::builder(Self::CLASS_NAME)
                     .call_as_constructor(Some(#path_constructor))
-                    .set_finalize(Some(#path_finalizer))
+                    #set_finalize
                     .set_attributes(rust_jsc::JSClassAttribute::NoAutomaticPrototype.into());
 
-                let class = builder.build()?;
-                manager.insert(class);
+                let class = builder.build::<#resource_type>()?;
+                manager.insert::<Self>(class);
                 Ok(())
             }
 

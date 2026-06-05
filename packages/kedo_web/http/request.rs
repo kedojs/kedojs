@@ -8,7 +8,7 @@ use kedo_std::{
     IncomingBodyStream, RequestBody, RequestRedirect, StreamDecoder,
     UnboundedBufferChannel,
 };
-use kedo_utils::downcast_ref;
+use kedo_utils::{downcast_ref, downcast_ref_mut};
 use rust_jsc::{
     callback, JSArray, JSContext, JSError, JSObject, JSResult, JSTypedArray, JSValue,
 };
@@ -16,6 +16,7 @@ use std::mem::ManuallyDrop;
 
 pub trait HttpRequestExt {
     fn from_value(value: &JSValue, ctx: &JSContext) -> JSResult<HttpRequest>;
+    #[allow(unused)]
     fn from_event(value: HttpRequestEvent) -> Result<HttpRequest, FetchError>;
 }
 
@@ -112,11 +113,10 @@ impl RequestBodyExt for RequestBody {
                 let state = downcast_state(ctx);
                 let class = state
                     .classes()
-                    .get(DecodedStreamResource::CLASS_NAME)
+                    .get::<DecodedStreamResource>()
                     .expect("DecodedStreamResource class not found");
 
-                let body_object =
-                    class.object::<StreamDecoder>(ctx, Some(Box::new(stream)));
+                let body_object = class.object::<StreamDecoder>(ctx, Some(stream));
                 Ok(Some(body_object))
             }
             RequestBody::Stream(None) => Ok(None),
@@ -129,15 +129,15 @@ impl RequestBodyExt for RequestBody {
             let buffer = JSTypedArray::from(source);
             Ok(RequestBody::Bytes(Bytes::from(buffer.as_vec()?)))
         } else if obj.has_property("stream") {
-            let stream = downcast_ref::<UnboundedBufferChannel<Vec<u8>>>(
-                &obj.get_property("stream")?.as_object()?,
-            );
+            // SAFETY: acquire_reader requires &mut self.
+            let stream_obj = obj.get_property("stream")?.as_object()?;
+            let stream = unsafe {
+                downcast_ref_mut::<UnboundedBufferChannel<Vec<u8>>>(&stream_obj)
+            };
             Ok(stream
-                .map(|mut s| {
+                .map(|s| {
                     RequestBody::Stream(
-                        s.as_mut()
-                            .acquire_reader()
-                            .map(StreamDecoder::internal_stream),
+                        s.acquire_reader().map(StreamDecoder::internal_stream),
                     )
                 })
                 .unwrap_or(RequestBody::None))
@@ -270,8 +270,9 @@ fn op_http_request_body(
     _: JSObject,
     request: JSObject,
 ) -> JSResult<JSValue> {
-    let client = downcast_ref::<HttpRequest>(&request);
-    let mut client = match client {
+    // SAFETY: take_body requires &mut self.
+    let client = unsafe { downcast_ref_mut::<HttpRequest>(&request) };
+    let client = match client {
         Some(client) => client,
         None => return Err(JSError::new_typ(&ctx, "[Op:Body] Invalid request")?),
     };

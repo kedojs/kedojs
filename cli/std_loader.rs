@@ -10,6 +10,7 @@ impl Default for StdModuleLoader {
     fn default() -> Self {
         let modules = vec![
             "@kedo/assert",
+            "@kedo/test",
             "@kedo/stream",
             "@kedo/events",
             "@kedo/ds",
@@ -43,6 +44,9 @@ impl ModuleLoader for StdModuleLoader {
         match module {
             "@kedo/assert" => {
                 Ok(include_str!("../build/@std/dist/assert/index.js").to_string())
+            }
+            "@kedo/test" => {
+                Ok(include_str!("../build/@std/dist/test/index.js").to_string())
             }
             "@kedo/stream" => {
                 Ok(include_str!("../build/@std/dist/stream/index.js").to_string())
@@ -78,6 +82,7 @@ mod tests {
     fn test_std_modules() {
         let std_modules = StdModuleLoader::default();
         assert_eq!(std_modules.resolve("@kedo/assert").unwrap(), "@kedo/assert");
+        assert_eq!(std_modules.resolve("@kedo/test").unwrap(), "@kedo/test");
         assert_eq!(std_modules.resolve("@kedo/stream").unwrap(), "@kedo/stream");
         assert_eq!(std_modules.resolve("@kedo/events").unwrap(), "@kedo/events");
         assert_eq!(std_modules.resolve("@kedo/ds").unwrap(), "@kedo/ds");

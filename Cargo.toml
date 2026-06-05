@@ -23,7 +23,7 @@ edition = "2021"
 repository = "https://github.com/kedojs/kedojs"
 
 [workspace.dependencies]
-rust_jsc = { path = "/Users/kcaicedo/Documents/Projects/rust-jsc" }
+rust_jsc = { path = "/Users/kcaicedo/Documents/Projects/runtime/rust-jsc" }
 # rust_jsc = "0.3.0"
 tokio = { version = "1.44.1", features = ["full"] }
 tokio-util = { version = "0.7.14", features = ["codec", "io"] }
@@ -37,6 +37,7 @@ encoding_rs = "0.8.35"
 url = "2.5.4"
 bytes = "1.10.1"
 futures = "0.3.31"
+rustc-hash = "2.1.1"
 base64 = "0.22.1"
 percent-encoding = "2.3.1"
 thiserror = "2.0.3"
@@ -54,12 +55,19 @@ kedo_fs = { path = "./packages/kedo_fs" }
 kedo_macros = { path = "./packages/kedo_macros" }
 kedo_std = { path = "./packages/kedo_std" }
 kedo_web = { path = "./packages/kedo_web" }
+criterion = { version = "0.5", features = ["html_reports"] }
+dhat = "0.3"
 
-#[profile.release]
-#opt-level = 3 # OR keep 3 for speed; "z" for size-optimized
-#lto = true
-#strip = true
-#debug = false
-#overflow-checks = false
-#panic = "abort"
-#codegen-units = 1
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+debug = false
+overflow-checks = false
+panic = "abort"
+codegen-units = 1
+
+[profile.bench]
+inherits = "release"
+debug = true
+strip = false

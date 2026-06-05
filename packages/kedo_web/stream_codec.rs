@@ -2,7 +2,7 @@ use futures::StreamExt;
 use kedo_core::{downcast_state, enqueue_job, native_job};
 use kedo_macros::js_class;
 use kedo_std::{StreamDecoder, StreamEncoder};
-use kedo_utils::{downcast_ref, js_error, js_error_typ, js_undefined};
+use kedo_utils::{js_error, js_error_typ, js_undefined};
 use rust_jsc::{callback, JSContext, JSError, JSObject, JSResult, JSTypedArray, JSValue};
 use std::mem::ManuallyDrop;
 
@@ -24,21 +24,34 @@ pub fn op_read_decoded_stream(
     callback: JSObject,
 ) -> JSResult<JSValue> {
     callback.protect();
+    resource.protect();
     let state = downcast_state(&ctx);
-    let resource = downcast_ref::<StreamDecoder>(&resource);
-    let mut decoded_stream = match resource {
-        Some(resource) => resource,
-        None => {
-            return Err(js_error_typ!(
-                &ctx,
-                "[Op:ReadDecoded] Invalid internal resource"
-            ))
-        }
-    };
+    // SAFETY: We take ownership during async work and restore before returning to JS.
+    let mut decoded_stream =
+        match unsafe { resource.take_private_data::<StreamDecoder>() } {
+            Some(stream) => stream,
+            None => {
+                return Err(js_error_typ!(
+                    &ctx,
+                    "[Op:ReadDecoded] Invalid internal resource"
+                ))
+            }
+        };
 
     enqueue_job!(state, async move {
         let result = decoded_stream.next().await;
         native_job!("op_read_decoded_stream", move |ctx| {
+            // SAFETY: restoring ownership back to the same JS object.
+            let restored = unsafe { resource.set_private_data(decoded_stream) };
+            if !restored {
+                resource.unprotect();
+                callback.unprotect();
+                return Err(js_error_typ!(
+                    &ctx,
+                    "[Op:ReadDecoded] Failed to restore resource state"
+                ));
+            }
+
             match result {
                 Some(Ok(bytes)) => {
                     let mut bytes: ManuallyDrop<Vec<u8>> =
@@ -60,6 +73,7 @@ pub fn op_read_decoded_stream(
                 }
             }
 
+            resource.unprotect();
             callback.unprotect();
             Ok(())
         })

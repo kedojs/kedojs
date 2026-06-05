@@ -2,6 +2,11 @@ use clap::{Parser, Subcommand};
 use kedo_runtime::runtime::Runtime;
 
 mod std_loader;
+mod testing;
+
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
 
 const STD_INDEX: &str = include_str!("../build/@std/dist/index.js");
 
@@ -16,9 +21,6 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    // Sets a custom config file
-    // #[arg(short, long, value_name = "FILE")]
-    // config: Option<PathBuf>,
     /// Turn debugging information on
     #[arg(short, long, action = clap::ArgAction::Count)]
     debug: u8,
@@ -34,6 +36,23 @@ enum Commands {
 
         /// Path to the script
         file: String,
+    },
+    /// Run tests
+    Test {
+        /// Paths to test files or directories (defaults to current directory)
+        paths: Vec<String>,
+
+        /// Filter tests by name (substring match)
+        #[arg(short, long)]
+        filter: Option<String>,
+
+        /// Reporter format: pretty, dot
+        #[arg(short, long, default_value = "pretty")]
+        reporter: String,
+
+        /// Default test timeout in milliseconds
+        #[arg(short, long, default_value = "5000")]
+        timeout: u64,
     },
     /// Build a project
     Bundle {
@@ -63,6 +82,9 @@ fn create_tokio_runtime() -> tokio::runtime::Runtime {
 }
 
 fn main() {
+    #[cfg(feature = "dhat-heap")]
+    let _profiler = dhat::Profiler::new_heap();
+
     let cli = Cli::parse();
 
     match &cli.command {
@@ -76,7 +98,6 @@ fn main() {
             // Load the standard library
             let result =
                 runtime.evaluate_module_from_source(STD_INDEX, "src/@std/index.js", None);
-            // let result = runtime.evaluate_module("./build/@std/dist/index.js");
             match result {
                 Ok(_) => {}
                 Err(e) => {
@@ -95,6 +116,27 @@ fn main() {
                     }
                 }
             });
+        }
+        Some(Commands::Test {
+            paths,
+            filter,
+            reporter,
+            timeout,
+        }) => {
+            let args = testing::common::TestArgs {
+                paths: if paths.is_empty() {
+                    vec![".".to_string()]
+                } else {
+                    paths.clone()
+                },
+                filter: filter.clone(),
+                reporter: testing::common::ReporterKind::from(reporter.as_str()),
+                timeout: *timeout,
+            };
+
+            let coordinator = testing::context::TestCoordinator::new(args);
+            let exit_code = coordinator.run();
+            std::process::exit(exit_code);
         }
         // Some(Commands::Bundle {
         //     output,

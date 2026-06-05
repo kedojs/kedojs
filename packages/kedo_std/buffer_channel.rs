@@ -148,7 +148,7 @@ pub struct BoundedBufferChannel<T> {
 
 impl<T> Drop for BoundedBufferChannel<T> {
     fn drop(&mut self) {
-        self.close();
+        // Keep drop side-effect free. Explicit close() controls shutdown semantics.
     }
 }
 
@@ -173,11 +173,12 @@ impl<T> BoundedBufferChannel<T> {
     /// ```
     pub fn new(capacity: usize) -> Self {
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
+        let completion = StreamCompletion::default();
 
         Self {
             sender: Some(BoundedBufferChannelWriter { sender }),
             receiver: Some(BoundedBufferChannelReader { receiver }),
-            completion: StreamCompletion::default(),
+            completion,
         }
     }
 }
@@ -201,8 +202,12 @@ impl<T> BufferChannel<BoundedBufferChannelReader<T>, BoundedBufferChannelWriter<
     }
 
     fn close(&mut self) {
+        let should_close = self.sender.is_some() || self.receiver.is_some();
         let _ = self.sender.take();
-        self.completion.close();
+        let _ = self.receiver.take();
+        if should_close {
+            self.completion.close();
+        }
     }
 
     fn completion(&self) -> StreamCompletion {
@@ -377,7 +382,7 @@ pub struct UnboundedBufferChannel<T> {
 
 impl<T> Drop for UnboundedBufferChannel<T> {
     fn drop(&mut self) {
-        self.close();
+        // Keep drop side-effect free. Explicit close() controls shutdown semantics.
     }
 }
 
@@ -398,11 +403,12 @@ impl<T> UnboundedBufferChannel<T> {
     /// ```
     pub fn new() -> Self {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let completion = StreamCompletion::default();
 
         Self {
             sender: Some(UnboundedBufferChannelWriter { sender }),
             receiver: Some(UnboundedBufferChannelReader { receiver }),
-            completion: StreamCompletion::default(),
+            completion,
         }
     }
 }
@@ -488,8 +494,12 @@ impl<T> BufferChannel<UnboundedBufferChannelReader<T>, UnboundedBufferChannelWri
     /// channel.close();
     /// ```
     fn close(&mut self) {
+        let should_close = self.sender.is_some() || self.receiver.is_some();
         let _ = self.sender.take();
-        self.completion.close();
+        let _ = self.receiver.take();
+        if should_close {
+            self.completion.close();
+        }
     }
 
     /// Gets the completion state for this channel.
@@ -695,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn test_bounded_buffer_channel_async_close() {
         let mut stream = BoundedBufferChannel::<Vec<u8>>::new(5);
-        let stream_writer = stream.writer().unwrap();
+        let stream_writer = stream.acquire_writer().unwrap();
         for i in 0..5 {
             stream_writer.write(vec![i as u8]).await.unwrap();
         }
@@ -707,7 +717,6 @@ mod tests {
         assert_eq!(result.unwrap(), vec![0]);
 
         drop(stream_reader);
-        let stream_writer = stream.writer().unwrap();
         let result = stream_writer.write(vec![5]).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), StreamError::Closed);
@@ -838,7 +847,7 @@ mod tests {
     #[tokio::test]
     async fn test_unbounded_buffer_channel_async_close() {
         let mut stream = UnboundedBufferChannel::<Vec<u8>>::new();
-        let stream_writer = stream.writer().unwrap();
+        let stream_writer = stream.writer().unwrap().clone();
         for i in 0..5 {
             stream_writer.try_write(vec![i as u8]).unwrap();
         }
@@ -850,7 +859,6 @@ mod tests {
         assert_eq!(result.unwrap(), vec![0]);
 
         drop(stream_reader);
-        let stream_writer = stream.writer().unwrap();
         let result = stream_writer.try_write(vec![5]);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), StreamError::Closed);

@@ -15,3 +15,11 @@ futures = { workspace = true, features = ["async-await"] }
 tokio = { workspace = true, features = ["time"] }
 kedo_utils.workspace = true
 kedo_std.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "class_table_bench"
+harness = false

@@ -7,7 +7,7 @@ use kedo_std::{
     BufferChannel, HttpResponse, InternalBodyStream, ResponseBody, StreamDecoder,
     StreamEncoder, UnboundedBufferChannel,
 };
-use kedo_utils::downcast_ref;
+use kedo_utils::downcast_ref_mut;
 use rust_jsc::{JSArray, JSContext, JSError, JSObject, JSResult, JSTypedArray, JSValue};
 use std::str::FromStr;
 
@@ -25,14 +25,16 @@ impl ResponseBodyExt for ResponseBody {
             let buffer = JSTypedArray::from(source);
             Ok(ResponseBody::Bytes(Bytes::from(buffer.as_vec()?)))
         } else if object.has_property("stream") {
-            let stream = downcast_ref::<UnboundedBufferChannel<Vec<u8>>>(
-                &object.get_property("stream")?.as_object()?,
-            );
-            let mut stream = match stream {
+            // SAFETY: acquire_reader requires &mut self.
+            let stream_obj = object.get_property("stream")?.as_object()?;
+            let stream = unsafe { downcast_ref_mut::<UnboundedBufferChannel<Vec<u8>>>(
+                &stream_obj,
+            ) };
+            let stream = match stream {
                 Some(stream) => stream,
                 None => return Ok(ResponseBody::None),
             };
-            let reader = match stream.as_mut().acquire_reader() {
+            let reader = match stream.acquire_reader() {
                 Some(reader) => reader,
                 None => return Ok(ResponseBody::None),
             };
@@ -83,21 +85,21 @@ impl FetchResponseExt<Self> for HttpResponse {
             ResponseBody::DecodedStream(stream_decoder) => {
                 let decoded_stream_class = state
                     .classes()
-                    .get(DecodedStreamResource::CLASS_NAME)
+                    .get::<DecodedStreamResource>()
                     .expect("DecodedBodyStream class not found");
 
                 let body_object = decoded_stream_class
-                    .object::<StreamDecoder>(ctx, Some(Box::new(stream_decoder)));
+                    .object::<StreamDecoder>(ctx, Some(stream_decoder));
                 value.set_property("body", &body_object, Default::default())?;
             }
             ResponseBody::EncodedStream(stream_encoder) => {
                 let encoded_stream_class = state
                     .classes()
-                    .get(EncodedStreamResource::CLASS_NAME)
+                    .get::<EncodedStreamResource>()
                     .expect("EncodedBodyStream class not found");
 
                 let body_object = encoded_stream_class
-                    .object::<StreamEncoder>(ctx, Some(Box::new(stream_encoder)));
+                    .object::<StreamEncoder>(ctx, Some(stream_encoder));
                 value.set_property("body", &body_object, Default::default())?;
             }
             _ => {}

@@ -1,7 +1,8 @@
 use futures::future::poll_fn;
 use kedo_console::Console;
 use kedo_core::{
-    AsyncJobQueue, ClassTable, CoreModuleLoader, CoreState, JobQueue, ProtoTable,
+    AsyncJobQueue, ClassTable, CoreModuleLoader, CoreState, JobQueue, ModuleSource,
+    ProtoTable,
 };
 use kedo_fs::FileSystemModuleLoader;
 use kedo_std::TimerQueue;
@@ -30,7 +31,7 @@ pub struct Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.context.set_shared_data(Box::new(()));
+        self.context.set_shared_data(());
     }
 }
 
@@ -68,7 +69,7 @@ impl Runtime {
             proto_table,
             module_loader,
         );
-        context.set_shared_data(Box::new(state.clone()));
+        context.set_shared_data(state.clone());
         let runtime = Runtime {
             context: Arc::new(context),
             state,
@@ -130,6 +131,12 @@ impl Runtime {
     fn init_module_loaders(module_loader: &mut CoreModuleLoader) {
         module_loader.add_source(WebModule);
         module_loader.add_source(FileSystemModuleLoader);
+    }
+
+    pub fn add_source(&self, source: impl ModuleSource + 'static) {
+        let mut module_loader = self.state.module_loader().borrow_mut();
+        module_loader.add_source(source);
+        module_loader.reload_module_keys(&self.context);
     }
 
     fn init_module(&self) {

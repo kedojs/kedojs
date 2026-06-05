@@ -4,7 +4,7 @@ use crate::{http::request::HttpRequestExt, signals::InternalSignal};
 use kedo_core::{define_exports, downcast_state, enqueue_job, native_job};
 use kedo_macros::js_class;
 use kedo_std::{FetchClient, FetchError, HttpRequest};
-use kedo_utils::{downcast_ref, js_error, js_undefined};
+use kedo_utils::{downcast_ref, downcast_ref_mut, js_error, js_undefined};
 use rust_jsc::{callback, JSContext, JSError, JSObject, JSResult, JSValue};
 
 #[js_class(
@@ -18,10 +18,10 @@ fn op_new_fetch_client(ctx: JSContext, _: JSObject, _: JSObject) -> JSResult<JSV
     let binding = downcast_state(&ctx);
     let class = binding
         .classes()
-        .get(FetchClientResource::CLASS_NAME)
+        .get::<FetchClientResource>()
         .expect("FetchClient class not found");
 
-    let object = class.object(&ctx, Some(Box::new(fetch_client)));
+    let object = class.object(&ctx, Some(fetch_client));
     object.protect();
     Ok(object.into())
 }
@@ -48,8 +48,9 @@ fn op_internal_fetch(
     let mut internal_signal = None;
     if !signal.is_undefined() && signal.is_object() {
         let signal = signal.as_object()?;
-        let oneshot_signal = downcast_ref::<InternalSignal>(&signal)
-            .map(|mut signal| signal.as_mut().get_signal());
+        // SAFETY: get_signal() requires &mut self; we have exclusive access.
+        let oneshot_signal = unsafe { downcast_ref_mut::<InternalSignal>(&signal) }
+            .map(|signal| signal.get_signal());
         if let Some(signal) = oneshot_signal {
             internal_signal = signal;
         }

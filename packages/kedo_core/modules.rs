@@ -120,6 +120,21 @@ impl CoreModuleLoader {
         ctx.set_module_loader(self.module_loader.clone());
     }
 
+    pub fn reinit(&self, ctx: &JSContext) {
+        let synthenic_keys: Vec<JSStringProctected> =
+            self.sources.keys().map(|k| k.as_str().into()).collect();
+
+        ctx.set_virtual_module_keys(synthenic_keys.as_slice());
+        ctx.set_module_loader(self.module_loader.clone());
+    }
+
+    pub fn reload_module_keys(&self, ctx: &JSContext) {
+        let synthetic_keys: Vec<JSStringProctected> =
+            self.sources.keys().map(|k| k.as_str().into()).collect();
+
+        ctx.set_virtual_module_keys(synthetic_keys.as_slice());
+    }
+
     pub fn add_loader(&mut self, loader: impl ModuleLoader + 'static) {
         self.loaders.push(Box::new(loader));
     }
@@ -225,18 +240,14 @@ impl CoreModuleLoader {
 
 #[cfg(test)]
 mod tests {
-
-    use std::{collections::HashSet, path::Path};
-
-    use kedo_std::TimerQueue;
-    use rust_jsc::{JSContext, JSObject, JSValue};
-
+    use super::*;
     use crate::{
         class_table::ClassTable, job::AsyncJobQueue, proto_table::ProtoTable,
         state::CoreState,
     };
-
-    use super::*;
+    use kedo_std::TimerQueue;
+    use rust_jsc::{JSContext, JSObject, JSValue};
+    use std::{collections::HashSet, path::Path};
 
     pub struct KedoSyn;
 
@@ -311,7 +322,7 @@ mod tests {
         loader.init(&ctx);
 
         let state = new_context_state(loader);
-        ctx.set_shared_data(Box::new(state));
+        ctx.set_shared_data(state);
 
         let result = ctx.evaluate_module(module_path.as_str());
         assert!(result.is_ok());
@@ -399,7 +410,7 @@ mod tests {
         loader.init(&ctx);
 
         let state = new_context_state(loader);
-        ctx.set_shared_data(Box::new(state));
+        ctx.set_shared_data(state);
 
         let result = ctx.evaluate_module(module_path.as_str());
 
@@ -480,7 +491,7 @@ mod tests {
         loader.init(&ctx);
 
         let state = new_context_state(loader);
-        ctx.set_shared_data(Box::new(state));
+        ctx.set_shared_data(state);
 
         let result = ctx.evaluate_module(module_path.as_str());
 

@@ -11,10 +11,10 @@ use kedo_std::{
     HttpResponseChannel, HttpServer, HttpServerBuilder, HttpSocketAddr, StreamError,
     UnboundedBufferChannelReader,
 };
-use kedo_utils::{downcast_ref, js_error, js_error_typ, js_undefined};
+use kedo_utils::{downcast_ref_mut, js_error, js_error_typ, js_undefined};
 use rust_jsc::{
-    callback, class::ClassError, constructor, finalize, JSClass, JSClassAttribute,
-    JSContext, JSError, JSFunction, JSObject, JSResult, JSValue, PrivateData,
+    callback, class::ClassError, constructor, JSClass, JSClassAttribute, JSContext,
+    JSError, JSFunction, JSObject, JSResult, JSValue,
 };
 use std::{
     net::{SocketAddr, ToSocketAddrs},
@@ -92,9 +92,11 @@ fn op_read_request_event(
     reader: JSObject,
 ) -> JSResult<JSValue> {
     let state = downcast_state(&ctx);
-    let reader = downcast_ref::<UnboundedBufferChannelReader<HttpRequestEvent>>(&reader);
-    let event = match reader {
-        Some(mut reader) => reader.try_read(),
+    // SAFETY: try_read requires &mut self
+    let event = match unsafe {
+        downcast_ref_mut::<UnboundedBufferChannelReader<HttpRequestEvent>>(&reader)
+    } {
+        Some(reader) => reader.try_read(),
         None => {
             return Err(js_error_typ!(
                 &ctx,
@@ -122,13 +124,13 @@ fn op_read_request_event(
     let sender = event.channel.take().expect("Failed to take sender");
 
     let request_object = classes
-        .get(HttpRequestResource::CLASS_NAME)
+        .get::<HttpRequestResource>()
         .expect("HttpRequestResource class not found")
-        .object::<HttpRequest>(&ctx, Some(Box::new(HttpRequest::new(event.req))));
+        .object::<HttpRequest>(&ctx, Some(HttpRequest::new(event.req)));
     let sender_object = classes
-        .get(RequestEventResource::CLASS_NAME)
+        .get::<RequestEventResource>()
         .expect("RequestEventResource class not found")
-        .object::<HttpResponseChannel>(&ctx, Some(Box::new(sender)));
+        .object::<HttpResponseChannel>(&ctx, Some(sender));
 
     let object = JSObject::new(&ctx);
     object.set_property("request", &request_object, Default::default())?;
@@ -145,23 +147,37 @@ fn op_read_async_request_event(
     callback: JSObject,
 ) -> JSResult<JSValue> {
     let state = downcast_state(&ctx);
-    let mut reader =
-        match downcast_ref::<UnboundedBufferChannelReader<HttpRequestEvent>>(&reader) {
-            Some(reader) => reader,
-            None => {
-                return Err(js_error_typ!(
-                    &ctx,
-                    "[Op:ReadRequestEvent] Invalid resource object"
-                ))
-            }
-        };
+    reader.protect();
+    // SAFETY: We take ownership during async work and restore before callback return.
+    let mut reader_state = match unsafe {
+        reader.take_private_data::<UnboundedBufferChannelReader<HttpRequestEvent>>()
+    } {
+        Some(stream_reader) => stream_reader,
+        None => {
+            return Err(js_error_typ!(
+                &ctx,
+                "[Op:ReadRequestEvent] Invalid resource object"
+            ))
+        }
+    };
 
     callback.protect();
 
     enqueue_job!(state, async move {
-        let event = reader.read().await;
+        let event = reader_state.read().await;
 
         native_job!("op_read_async_request_event", move |ctx| {
+            // SAFETY: restoring ownership back to the same JS object.
+            let restored = unsafe { reader.set_private_data(reader_state) };
+            if !restored {
+                reader.unprotect();
+                callback.unprotect();
+                return Err(js_error_typ!(
+                    &ctx,
+                    "[Op:ReadRequestEvent] Failed to restore resource state"
+                ));
+            }
+
             let state = downcast_state(&ctx);
             let classes = state.classes();
             let mut event = match event {
@@ -172,12 +188,14 @@ fn op_read_async_request_event(
                             None,
                             &[js_undefined!(&ctx), JSValue::number(&ctx, err.into())],
                         )?;
+                        reader.unprotect();
                         callback.unprotect();
                         return Ok(());
                     }
                     _ => {
                         let _ = callback
                             .call(None, &[js_error!(ctx, format!("{}", err)).into()])?;
+                        reader.unprotect();
                         callback.unprotect();
                         return Ok(());
                     }
@@ -186,18 +204,19 @@ fn op_read_async_request_event(
 
             let sender = event.channel.take().expect("Failed to take sender");
             let request_object = classes
-                .get(HttpRequestResource::CLASS_NAME)
+                .get::<HttpRequestResource>()
                 .expect("HttpRequestResource class not found")
-                .object::<HttpRequest>(&ctx, Some(Box::new(HttpRequest::new(event.req))));
+                .object::<HttpRequest>(&ctx, Some(HttpRequest::new(event.req)));
             let sender_object = classes
-                .get(RequestEventResource::CLASS_NAME)
+                .get::<RequestEventResource>()
                 .expect("RequestEventResource class not found")
-                .object::<HttpResponseChannel>(&ctx, Some(Box::new(sender)));
+                .object::<HttpResponseChannel>(&ctx, Some(sender));
 
             let object = JSObject::new(&ctx);
             object.set_property("request", &request_object, Default::default())?;
             object.set_property("sender", &sender_object, Default::default())?;
             let _ = callback.call(None, &[js_undefined!(&ctx), object.into()])?;
+            reader.unprotect();
             callback.unprotect();
             Ok(())
         })
@@ -250,8 +269,8 @@ fn op_internal_start_server(
         let signal = signal.as_object()?;
         signal.protect();
 
-        internal_signal = match downcast_ref::<InternalSignal>(&signal) {
-            Some(mut internal) => internal.get_signal(),
+        internal_signal = match unsafe { downcast_ref_mut::<InternalSignal>(&signal) } {
+            Some(internal) => internal.get_signal(),
             None => return Err(js_error!(&ctx, "Invalid Signal Object").into()),
         };
     }
@@ -270,9 +289,9 @@ fn op_internal_start_server(
                 Ok((http_server, reader)) => {
                     let reader_object = state
                         .classes()
-                        .get(NetworkBufferChannelReaderResource::CLASS_NAME)
+                        .get::<NetworkBufferChannelReaderResource>()
                         .expect("NetworkBufferChannelReaderResource not found")
-                        .object(&ctx, Some(Box::new(reader)));
+                        .object(&ctx, Some(reader));
 
                     let shutdown_signal =
                         handle_server_shutdown(http_server, internal_signal);
@@ -366,19 +385,11 @@ impl RequestEventResource {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
             .call_as_constructor(Some(Self::constructor))
-            .set_finalize(Some(Self::finalize))
             .set_attributes(JSClassAttribute::NoAutomaticPrototype.into())
-            .build()?;
+            .build::<HttpResponseChannel>()?;
 
-        manaager.insert(class);
+        manaager.insert::<Self>(class);
         Ok(())
-    }
-
-    /// finalize is called when the object is being garbage collected.
-    /// This is the place to clean up any resources that the object may hold.
-    #[finalize]
-    fn finalize(_: PrivateData) {
-        // Any necessary cleanup can be implemented here
     }
 
     #[constructor]
@@ -388,7 +399,7 @@ impl RequestEventResource {
         _args: &[JSValue],
     ) -> JSResult<JSValue> {
         let state = downcast_state(&ctx);
-        let class = match state.classes().get(RequestEventResource::CLASS_NAME) {
+        let class = match state.classes().get::<RequestEventResource>() {
             Some(class) => class,
             None => Err(JSError::new_typ(&ctx, "RequestEvent class not found")?)?,
         };
@@ -413,8 +424,9 @@ fn op_send_event_response(
         Err(err) => return Err(JSError::new_typ(&ctx, format!("{}", err))?)?,
     };
 
-    let http_sender = match downcast_ref::<HttpResponseChannel>(&sender) {
-        Some(sender) => sender.take(),
+    // SAFETY: take ownership — Sender::send() consumes self.
+    let http_sender = match unsafe { sender.take_private_data::<HttpResponseChannel>() } {
+        Some(sender) => sender,
         None => {
             return Err(js_error_typ!(
                 &ctx,

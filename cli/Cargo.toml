@@ -11,8 +11,23 @@ path = "main.rs"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+dhat-heap = ["dep:dhat"]
+
 [dependencies]
 clap = { version = "4.5.3", features = ["derive"] }
 kedo_runtime.workspace = true
+rust_jsc.workspace = true
+kedo_macros.workspace = true
+kedo_core.workspace = true
+kedo_utils.workspace = true
 tokio = { version = "1", features = ["full"] }
 bundler = { path = "../bundler" }
+walkdir = "2.5.0"
+rayon = "1.10.0"
+regex = "1.10"
+glob = "0.3"
+dhat = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = "3.8"

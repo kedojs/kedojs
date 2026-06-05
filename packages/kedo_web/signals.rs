@@ -1,9 +1,9 @@
 use futures::channel::oneshot;
 use kedo_core::{downcast_state, ClassTable, ProtoTable};
-use kedo_utils::{downcast_ref, drop_ptr};
+use kedo_utils::downcast_ref_mut;
 use rust_jsc::{
-    callback, class::ClassError, constructor, finalize, JSClass, JSClassAttribute,
-    JSContext, JSError, JSFunction, JSObject, JSResult, JSValue, PrivateData,
+    callback, class::ClassError, constructor, JSClass, JSClassAttribute, JSContext,
+    JSError, JSFunction, JSObject, JSResult, JSValue,
 };
 use std::{
     future::Future,
@@ -62,11 +62,10 @@ impl InternalSignal {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
             .call_as_constructor(Some(Self::constructor))
-            .set_finalize(Some(Self::finalize))
             .set_attributes(JSClassAttribute::NoAutomaticPrototype.into())
-            .build()?;
+            .build::<InternalSignal>()?;
 
-        manaager.insert(class);
+        manaager.insert::<Self>(class);
         Ok(())
     }
 
@@ -75,7 +74,7 @@ impl InternalSignal {
         manager: &mut ClassTable,
         ctx: &JSContext,
     ) -> Result<(), ClassError> {
-        let class = manager.get(InternalSignal::CLASS_NAME).unwrap();
+        let class = manager.get::<InternalSignal>().unwrap();
         let template_object = class.object::<InternalSignal>(ctx, None);
         proto_manager.insert(InternalSignal::PROTO_NAME.to_string(), template_object);
         Ok(())
@@ -95,13 +94,6 @@ impl InternalSignal {
         Ok(())
     }
 
-    /// finalize is called when the object is being garbage collected.
-    /// This is the place to clean up any resources that the object may hold.
-    #[finalize]
-    fn finalize(data_ptr: PrivateData) {
-        drop_ptr::<InternalSignal>(data_ptr);
-    }
-
     #[constructor]
     fn constructor(
         ctx: JSContext,
@@ -109,14 +101,13 @@ impl InternalSignal {
         _: &[JSValue],
     ) -> JSResult<JSValue> {
         let state = downcast_state(&ctx);
-        let class = state.classes().get(InternalSignal::CLASS_NAME).unwrap();
+        let class = state.classes().get::<InternalSignal>().unwrap();
         let (oneshot_signal, sender) = OneshotSignal::new();
         let internal_signal = InternalSignal {
             sender: Some(sender),
             signal: Some(oneshot_signal),
         };
-        let object =
-            class.object::<InternalSignal>(&ctx, Some(Box::new(internal_signal)));
+        let object = class.object::<InternalSignal>(&ctx, Some(internal_signal));
 
         object.set_prototype(&constructor);
         Ok(object.into())
@@ -135,7 +126,8 @@ fn op_send_signal(
         None => return Err(JSError::new_typ(&ctx, "Missing arguments")?),
     };
 
-    if let Some(mut resource) = downcast_ref::<InternalSignal>(&resource_args) {
+    if let Some(resource) = unsafe { downcast_ref_mut::<InternalSignal>(&resource_args) }
+    {
         match resource.sender.take() {
             Some(sender) => {
                 let _ = sender.send(());

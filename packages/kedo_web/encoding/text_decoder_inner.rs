@@ -1,10 +1,9 @@
 use encoding_rs::Decoder;
 use encoding_rs::Encoding;
 use kedo_core::{downcast_state, ClassTable, ProtoTable};
-use kedo_utils::drop_ptr;
 use rust_jsc::{
-    class::ClassError, constructor, finalize, JSClass, JSClassAttribute, JSContext,
-    JSError, JSObject, JSResult, JSValue, PrivateData,
+    class::ClassError, constructor, JSClass, JSClassAttribute, JSContext, JSError,
+    JSObject, JSResult, JSValue,
 };
 
 pub struct InnerTextDecoder {
@@ -36,7 +35,7 @@ impl EncodingTextDecoder {
         ctx: &JSContext,
     ) -> Result<(), ClassError> {
         let class = manager
-            .get(EncodingTextDecoder::CLASS_NAME)
+            .get::<EncodingTextDecoder>()
             .expect("EncodingTextDecoder Class not found");
         let template_object = class.object::<InnerTextDecoder>(ctx, None);
         proto_manager
@@ -62,19 +61,11 @@ impl EncodingTextDecoder {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
             .call_as_constructor(Some(Self::constructor))
-            .set_finalize(Some(Self::finalize))
             .set_attributes(JSClassAttribute::NoAutomaticPrototype.into())
-            .build()?;
+            .build::<InnerTextDecoder>()?;
 
-        manaager.insert(class);
+        manaager.insert::<Self>(class);
         Ok(())
-    }
-
-    /// finalize is called when the object is being garbage collected.
-    /// This is the place to clean up any resources that the object may hold.
-    #[finalize]
-    fn finalize(data_ptr: PrivateData) {
-        drop_ptr::<InnerTextDecoder>(data_ptr);
     }
 
     #[constructor]
@@ -100,7 +91,7 @@ impl EncodingTextDecoder {
         let state = downcast_state(&ctx);
         let class = state
             .classes()
-            .get(EncodingTextDecoder::CLASS_NAME)
+            .get::<EncodingTextDecoder>()
             .unwrap();
 
         let encoding = Encoding::for_label(label.as_bytes()).ok_or_else(|| {
@@ -114,7 +105,7 @@ impl EncodingTextDecoder {
 
         let inner_decoder = InnerTextDecoder::new(decoder, fatal, ignore_bom);
         let object =
-            class.object::<InnerTextDecoder>(&ctx, Some(Box::new(inner_decoder)));
+            class.object::<InnerTextDecoder>(&ctx, Some(inner_decoder));
         object.set_prototype(&constructor);
         Ok(object.into())
     }

@@ -5,7 +5,7 @@ use kedo_std::{
     BufferChannelWriter, StreamError, UnboundedBufferChannel,
     UnboundedBufferChannelReader,
 };
-use kedo_utils::{downcast_ref, js_error, js_error_typ, js_undefined};
+use kedo_utils::{downcast_ref, downcast_ref_mut, js_error, js_error_typ, js_undefined};
 use rust_jsc::{
     callback, constructor, JSContext, JSError, JSObject, JSResult, JSTypedArray, JSValue,
 };
@@ -38,12 +38,11 @@ fn stream_reource_constructor(
     let state = downcast_state(&ctx);
     let class = state
         .classes()
-        .get(ReadableStreamResource::CLASS_NAME)
+        .get::<ReadableStreamResource>()
         .expect("ReadableStreamResource class not found");
 
     let stream = BoundedBufferChannel::new(high_water_mark as usize);
-    let object =
-        class.object::<BoundedBufferChannel<Vec<u8>>>(&ctx, Some(Box::new(stream)));
+    let object = class.object::<BoundedBufferChannel<Vec<u8>>>(&ctx, Some(stream));
 
     object.set_prototype(&constructor);
     Ok(object.into())
@@ -75,12 +74,11 @@ fn unbounded_stream_resource_constructor(
     let state = downcast_state(&ctx);
     let class = state
         .classes()
-        .get(UnboundedReadableStreamResource::CLASS_NAME)
+        .get::<UnboundedReadableStreamResource>()
         .expect("UnboundedReadableStreamResource class not found");
 
     let stream = UnboundedBufferChannel::new();
-    let object =
-        class.object::<UnboundedBufferChannel<Vec<u8>>>(&ctx, Some(Box::new(stream)));
+    let object = class.object::<UnboundedBufferChannel<Vec<u8>>>(&ctx, Some(stream));
 
     object.set_prototype(&constructor);
     Ok(object.into())
@@ -114,16 +112,29 @@ macro_rules! channel_op_read {
             callback: JSObject,
         ) -> JSResult<JSValue> {
             callback.protect();
-            let reader = downcast_ref::<$stream<Vec<u8>>>(&reader);
-            let mut stream_reader = match reader {
-                Some(reader) => reader,
-                None => return Err(js_error_typ!(&ctx, "[Op:Read] Invalid reader")),
-            };
+            reader.protect();
+            // SAFETY: We take ownership during async work and restore before callback return.
+            let mut stream_reader =
+                match unsafe { reader.take_private_data::<$stream<Vec<u8>>>() } {
+                    Some(stream) => stream,
+                    None => return Err(js_error_typ!(&ctx, "[Op:Read] Invalid reader")),
+                };
 
             let state = downcast_state(&ctx);
             enqueue_job!(state, async move {
                 let result = stream_reader.read().await;
                 native_job!(stringify!($name), move |ctx| {
+                    // SAFETY: restoring ownership back to the same JS object.
+                    let restored = unsafe { reader.set_private_data(stream_reader) };
+                    if !restored {
+                        reader.unprotect();
+                        callback.unprotect();
+                        return Err(js_error_typ!(
+                            &ctx,
+                            "[Op:Read] Failed to restore reader state"
+                        ));
+                    }
+
                     match result {
                         Ok(bytes) => {
                             let chunk = bytes_to_js_value(&ctx, bytes)?;
@@ -155,6 +166,7 @@ macro_rules! channel_op_read {
                         },
                     }
 
+                    reader.unprotect();
                     callback.unprotect();
                     Ok(())
                 })
@@ -174,16 +186,17 @@ macro_rules! channel_op_read_sync {
             _: JSObject,
             reader: JSObject,
         ) -> JSResult<JSValue> {
-            let reader = downcast_ref::<$stream<Vec<u8>>>(&reader);
-            let mut readable_stream = match reader {
-                Some(stream) => stream,
-                None => {
-                    return Err(js_error_typ!(
-                        &ctx,
-                        "[Op][ReadSync] Invalid stream reader"
-                    ))
-                }
-            };
+            // SAFETY: We have exclusive access during this synchronous callback.
+            let readable_stream =
+                match unsafe { downcast_ref_mut::<$stream<Vec<u8>>>(&reader) } {
+                    Some(stream) => stream,
+                    None => {
+                        return Err(js_error_typ!(
+                            &ctx,
+                            "[Op][ReadSync] Invalid stream reader"
+                        ))
+                    }
+                };
 
             match readable_stream.try_read() {
                 Ok(bytes) => {
@@ -212,8 +225,9 @@ macro_rules! channel_op_write {
             callback: JSObject,
         ) -> JSResult<JSValue> {
             callback.protect();
-            let channel = downcast_ref::<$stream<Vec<u8>>>(&resource);
-            let mut channel = match channel {
+            // SAFETY: We have exclusive access during this synchronous callback.
+            let channel = match unsafe { downcast_ref_mut::<$stream<Vec<u8>>>(&resource) }
+            {
                 Some(stream) => stream,
                 None => {
                     return Err(js_error_typ!(&ctx, "[Op:Write]Invalid stream resource"))
@@ -280,8 +294,7 @@ macro_rules! channel_op_write_sync {
             resource: JSObject,
             chunk: JSValue,
         ) -> JSResult<JSValue> {
-            let resource = downcast_ref::<$stream<Vec<u8>>>(&resource);
-            let channel = match resource {
+            let channel = match downcast_ref::<$stream<Vec<u8>>>(&resource) {
                 Some(stream) => stream,
                 None => return Err(js_error_typ!(&ctx, "[Op:WriteSync] Invalid stream")),
             };
@@ -366,8 +379,9 @@ macro_rules! channel_op_close {
             _: JSObject,
             resource: JSObject,
         ) -> JSResult<JSValue> {
-            let internal_stream = downcast_ref::<$stream<Vec<u8>>>(&resource);
-            let mut channel = match internal_stream {
+            // SAFETY: We have exclusive access during this synchronous callback.
+            let channel = match unsafe { downcast_ref_mut::<$stream<Vec<u8>>>(&resource) }
+            {
                 Some(stream) => stream,
                 None => return Ok(JSValue::undefined(&ctx)),
             };
@@ -387,7 +401,9 @@ macro_rules! channel_op_acquire_reader {
             _: JSObject,
             resource: JSObject,
         ) -> JSResult<JSValue> {
-            let mut channel = match downcast_ref::<$stream<Vec<u8>>>(&resource) {
+            // SAFETY: acquire_reader requires &mut self.
+            let channel = match unsafe { downcast_ref_mut::<$stream<Vec<u8>>>(&resource) }
+            {
                 Some(channel) => channel,
                 None => {
                     return Err(js_error_typ!(
@@ -407,11 +423,10 @@ macro_rules! channel_op_acquire_reader {
             let state = downcast_state(&ctx);
             let class = state
                 .classes()
-                .get($class_name::CLASS_NAME)
+                .get::<$class_name>()
                 .expect("ReadableStreamResourceReader class not found");
 
-            let stream_reader =
-                class.object::<$reader<Vec<u8>>>(&ctx, Some(Box::new(reader)));
+            let stream_reader = class.object::<$reader<Vec<u8>>>(&ctx, Some(reader));
 
             Ok(stream_reader.into())
         }

@@ -64,3 +64,6 @@
 - Run javascript modules in release mode:
   - `./target/release/kedo run ./tests/web/fetch.js`
   - `./target/release/kedo run ./tests/http/server.js`
+
+Notes.
+Always use the make `make run` command eg: `make run file=./tests/test/simple.js`

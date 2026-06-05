@@ -367,6 +367,7 @@ mod tests {
         request::{HttpRequest, HttpRequestBuilder, RequestBody},
         response::ResponseBody,
     };
+    use crate::utils::TryClone;
     use crate::{TcpListener, TcpOptions};
     use bytes::Bytes;
     use futures::stream::TryStreamExt;
@@ -510,14 +511,25 @@ mod tests {
         key
     }
 
+    fn get_free_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("Failed to bind ephemeral port");
+        listener
+            .local_addr()
+            .expect("Failed to inspect local addr")
+            .port()
+    }
+
     #[tokio::test]
     async fn test_http_server() {
-        let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
+        let port = get_free_port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let mut headers = hyper::header::HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
+        let url = format!("http://127.0.0.1:{}", port).parse::<Uri>().unwrap();
         let request = HttpRequestBuilder::new()
             .method("GET")
-            .uri(Uri::from_static("http://127.0.0.1:8080"))
+            .uri(url)
             .headers(headers)
             .body(RequestBody::None)
             .build()
@@ -551,10 +563,41 @@ mod tests {
 
     async fn send_client_request(request: HttpRequest) -> (String, u16) {
         let client = FetchClient::new();
-        let mut response = match client.execute(request).unwrap().await {
-            Ok(res) => res,
-            Err(err) => {
-                panic!("Failed to fetch: {}", err.describe());
+        let mut response = {
+            let mut last_error = None;
+            let mut response = None;
+
+            for _ in 0..10 {
+                let retry_request = request
+                    .try_clone()
+                    .expect("Failed to clone request for retry");
+                match client.execute(retry_request).unwrap().await {
+                    Ok(res) => {
+                        response = Some(res);
+                        break;
+                    }
+                    Err(err) => {
+                        let description = err.describe();
+                        last_error = Some(description.clone());
+                        if description.contains("SendRequest")
+                            || description
+                                .contains("connection closed before message completed")
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(50))
+                                .await;
+                            continue;
+                        }
+                        panic!("Failed to fetch: {}", description);
+                    }
+                }
+            }
+
+            match response {
+                Some(res) => res,
+                None => panic!(
+                    "Failed to fetch after retries: {}",
+                    last_error.unwrap_or_else(|| "unknown error".to_string())
+                ),
             }
         };
 
@@ -595,15 +638,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_https_server() {
-        let addr = SocketAddr::from(([127, 0, 0, 1], 8082));
+        let port = get_free_port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let mut headers = hyper::header::HeaderMap::new();
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        let url = format!("https://localhost:{}", port)
+            .parse::<Uri>()
+            .unwrap();
         let request = HttpRequestBuilder::new()
             .method("GET")
-            .uri(Uri::from_static("https://localhost:8082"))
+            .uri(url)
             .headers(headers)
             .body(RequestBody::None)
             .build()
@@ -634,7 +681,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_https_server_multiple_requests() {
-        let addr = SocketAddr::from(([127, 0, 0, 1], 8083));
+        let port = get_free_port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let (server, mut reader) = create_https_server(addr).await;
         let handler = server.listen();
         let mut headers = hyper::header::HeaderMap::new();
@@ -660,9 +708,12 @@ mod tests {
             },
             async move {
                 for _ in 0..3 {
+                    let url = format!("https://localhost:{}", port)
+                        .parse::<Uri>()
+                        .unwrap();
                     let request = HttpRequestBuilder::new()
                         .method("GET")
-                        .uri(Uri::from_static("https://localhost:8083"))
+                        .uri(url)
                         .headers(headers.clone())
                         .body(RequestBody::None)
                         .build()
