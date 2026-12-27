@@ -1,0 +1,58 @@
+[
+  {
+    "id": "streams-readable-constructor",
+    "area": "streams",
+    "feature": "ReadableStream constructor",
+    "source": "../references/wpt/streams/readable-streams/constructor.any.js",
+    "expected": "pass",
+    "notes": "Constructor and queuing strategy smoke coverage."
+  },
+  {
+    "id": "streams-readable-default-reader",
+    "area": "streams",
+    "feature": "ReadableStreamDefaultReader",
+    "source": "../references/wpt/streams/readable-streams/default-reader.any.js",
+    "expected": "pass",
+    "notes": "Reader locking, closed promises, cancellation, and rejection behavior."
+  },
+  {
+    "id": "fetch-headers-structure",
+    "area": "fetch",
+    "feature": "Headers structure",
+    "source": "../references/wpt/fetch/api/headers/headers-structure.any.js",
+    "expected": "pass",
+    "notes": "Baseline Headers constructor and interface structure."
+  },
+  {
+    "id": "fetch-headers-basic",
+    "area": "fetch",
+    "feature": "Headers basic behavior",
+    "source": "../references/wpt/fetch/api/headers/headers-basic.any.js",
+    "expected": "pass",
+    "notes": "Constructor inputs, append/set/get/delete/has, and iterator behavior."
+  },
+  {
+    "id": "fetch-request-structure",
+    "area": "fetch",
+    "feature": "Request structure",
+    "source": "../references/wpt/fetch/api/request/request-structure.any.js",
+    "expected": "pass",
+    "notes": "Request method, URL, headers, mode, cache, redirect, credentials, and body surface."
+  },
+  {
+    "id": "fetch-response-static-json",
+    "area": "fetch",
+    "feature": "Response.json",
+    "source": "../references/wpt/fetch/api/response/response-static-json.any.js",
+    "expected": "pass",
+    "notes": "Response.json status/header/body encoding behavior."
+  },
+  {
+    "id": "fetch-response-static-redirect",
+    "area": "fetch",
+    "feature": "Response.redirect",
+    "source": "../references/wpt/fetch/api/response/response-static-redirect.any.js",
+    "expected": "pass",
+    "notes": "Redirect status validation, default status, and Location header behavior."
+  }
+]

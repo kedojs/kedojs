@@ -71,8 +71,14 @@ impl TestCoordinator {
         let tokio_runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
-            .build()
-            .expect("Failed to create tokio runtime");
+            .build();
+        let tokio_runtime = match tokio_runtime {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("Failed to create Tokio runtime: {error}");
+                return 1;
+            }
+        };
 
         let overall_start = Instant::now();
         let mut aggregate = TestSummary::default();
@@ -82,7 +88,11 @@ impl TestCoordinator {
         reporter.on_run_start(file_count);
 
         for file in &files {
-            let runner = TestRunner::new(file.clone());
+            let runner = TestRunner::new(
+                file.clone(),
+                self.args.filter.clone(),
+                self.args.timeout,
+            );
             let result = tokio_runtime.block_on(async { runner.run().await });
 
             match result {

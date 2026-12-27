@@ -428,6 +428,52 @@ for await (const value of myReadableStream) {
 
 assert.strictEqual(iteratorCount, 3, "Should have read all 3 values");
 
+// |--------------------------------------|
+// | ReadableStream tee                   |
+// |--------------------------------------|
+const teeStream = new ReadableStream({
+  start(controller) {
+    controller.enqueue("tee one");
+    controller.enqueue("tee two");
+    controller.close();
+  },
+});
+
+const [teeBranch1, teeBranch2] = teeStream.tee();
+const teeReader1 = teeBranch1.getReader();
+const teeReader2 = teeBranch2.getReader();
+
+assert.deepStrictEqual(
+  await teeReader1.read(),
+  { value: "tee one", done: false },
+  "First tee branch should receive the first chunk",
+);
+assert.deepStrictEqual(
+  await teeReader2.read(),
+  { value: "tee one", done: false },
+  "Second tee branch should receive the first chunk",
+);
+assert.deepStrictEqual(
+  await teeReader1.read(),
+  { value: "tee two", done: false },
+  "First tee branch should receive the second chunk",
+);
+assert.deepStrictEqual(
+  await teeReader2.read(),
+  { value: "tee two", done: false },
+  "Second tee branch should receive the second chunk",
+);
+assert.deepStrictEqual(
+  await teeReader1.read(),
+  { value: undefined, done: true },
+  "First tee branch should close",
+);
+assert.deepStrictEqual(
+  await teeReader2.read(),
+  { value: undefined, done: true },
+  "Second tee branch should close",
+);
+
 console.log("ReadableStream tests passed");
 // new Blob(["test"], { type: "text/plain" });
 console.log(decodeURIComponent("test %40"));

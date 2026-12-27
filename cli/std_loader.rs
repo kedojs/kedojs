@@ -8,7 +8,7 @@ pub struct StdModuleLoader {
 
 impl Default for StdModuleLoader {
     fn default() -> Self {
-        let modules = vec![
+        let modules = [
             "@kedo/assert",
             "@kedo/test",
             "@kedo/stream",
@@ -68,7 +68,7 @@ impl ModuleLoader for StdModuleLoader {
             "@kedo/web" => {
                 Ok(include_str!("../build/@std/dist/web/index.js").to_string())
             }
-            _ => return Err(ModuleError::NotFound(module.to_string())),
+            _ => Err(ModuleError::NotFound(module.to_string())),
         }
     }
 }
@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn test_runtime_state() {
-        let runtime = Runtime::new();
+        let runtime = Runtime::new().unwrap();
         runtime.add_loader(StdModuleLoader::default());
 
         let result = runtime.evaluate_module_from_source(

@@ -58,10 +58,9 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let resource_type = &args.resource;
 
-    let constructor_name = args.constructor.unwrap_or_else(|| {
-        let ident = format_ident!("constructor");
-        return ident;
-    });
+    let constructor_name = args
+        .constructor
+        .unwrap_or_else(|| format_ident!("constructor"));
     let finalizer_name = args.finalizer;
 
     // Generate implementations
@@ -73,7 +72,7 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
                 constructor: rust_jsc::JSObject,
                 _args: &[rust_jsc::JSValue]
             ) -> rust_jsc::JSResult<rust_jsc::JSValue> {
-                let state = kedo_core::downcast_state(&ctx);
+                let state = kedo_core::try_state(&ctx)?;
                 let class = match state.classes().get::<#struct_name>() {
                     Some(class) => class,
                     None => return Err(rust_jsc::JSError::new_typ(
@@ -100,14 +99,14 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
                 ctx: &rust_jsc::JSContext,
             ) -> Result<(), rust_jsc::class::ClassError> {
                 let class = manager.get::<Self>()
-                    .ok_or_else(|| rust_jsc::class::ClassError::RetainFailed)?;
+                    .ok_or_else(|| rust_jsc::class::ClassError::CreateFailed)?;
                 let template_object = class.object::<#resource_type>(ctx, None);
                 proto_manager.insert(Self::PROTO_NAME.to_string(), template_object);
                 Ok(())
             }
 
             pub fn template_object(ctx: &rust_jsc::JSContext, scope: &rust_jsc::JSObject) -> rust_jsc::JSResult<()> {
-                let state = kedo_core::downcast_state(ctx);
+                let state = kedo_core::try_state(ctx)?;
                 let template_object = match state.protos().get(Self::PROTO_NAME) {
                         Some(template_object) => template_object,
                         None => return Err(rust_jsc::JSError::new_typ(

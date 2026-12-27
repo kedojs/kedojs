@@ -64,11 +64,15 @@ interface ReadableStreamIteratorOptions {
 }
 
 interface UnderlyingSourceStartCallback<R = any> {
-    (controller: ReadableStreamDefaultController): R;
+    (
+        controller: import("@kedo:int/std/stream").ReadableStreamDefaultController,
+    ): R;
 }
 
 interface UnderlyingSourcePullCallback<R = any> {
-    (controller: ReadableStreamDefaultController): Promise<R>;
+    (
+        controller: import("@kedo:int/std/stream").ReadableStreamDefaultController,
+    ): Promise<R>;
 }
 
 interface UnderlyingSourceCancelCallback<R = any> {
@@ -100,7 +104,7 @@ interface ReadableStreamBYOBReaderReadOptions {
 
 declare interface ReadableStreamGenericReader {
     /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/ReadableStreamBYOBReader/closed) */
-    readonly closed: Promise<undefined>;
+    readonly closed: Promise<void>;
     /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/ReadableStreamBYOBReader/cancel) */
     cancel(reason: any): Promise<void>;
 }
@@ -168,18 +172,18 @@ declare module "@kedo:int/std/stream" {
         );
         get locked(): boolean;
         cancel(reason: any): Promise<void>;
+        tee(): [ReadableStream, ReadableStream];
         static from<T>(
             asyncIterable: Iterable<T> | AsyncIterable<T>,
         ): ReadableStream;
-        getReader<
-            T = ReadableStreamDefaultReader | ReadableStreamBYOBReader,
-        >(options?: { mode: "byob" }): T;
+        getReader(): ReadableStreamDefaultReader;
+        getReader(options: { mode: "byob" }): ReadableStreamBYOBReader;
         values(args?: { preventCancel?: boolean }): AsyncIterableIterator<any>;
         [Symbol.asyncIterator]<T>(): AsyncIterableIterator<T>;
     }
 
     export class ReadableStreamBYOBRequest {
-        get view(): ArrayBufferView<ArrayBuffer> | ReadableByteStreamController;
+        get view(): ArrayBufferView | null;
         respond(bytesWritten: number): void;
         respondWithNewView(view: ArrayBufferView): void;
     }
@@ -199,7 +203,7 @@ declare module "@kedo:int/std/stream" {
             options?: ReadableStreamBYOBReaderReadOptions | undefined,
         ): Promise<ReadableStreamReadResult<any>>;
         cancel(reason: any): Promise<void>;
-        get closed(): any;
+        get closed(): Promise<void>;
         releaseLock(): void;
     }
 
@@ -207,9 +211,9 @@ declare module "@kedo:int/std/stream" {
         implements IReadableStreamDefaultReader
     {
         constructor(stream: ReadableStream);
-        get closed(): any;
+        get closed(): Promise<void>;
         cancel(reason: any): Promise<void>;
-        read(): any;
+        read(): Promise<ReadableStreamReadResult<any>>;
         releaseLock(): void;
     }
 
@@ -219,6 +223,11 @@ declare module "@kedo:int/std/stream" {
         error(e: any): void;
         enqueue(chunk: any): void;
     }
+
+    export function readableStreamTee(
+        stream: ReadableStream,
+        cloneForBranch2?: boolean,
+    ): [ReadableStream, ReadableStream];
 
     // https://streams.spec.whatwg.org/#bytelengthqueuingstrategy
     // A common queuing strategy when dealing with bytes is to wait until

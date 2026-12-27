@@ -45,11 +45,18 @@ packages/kedo_core/benches/
 packages/kedo_std/tests/
   stream_ops.rs                 #   Stream channel integration tests (20 tests)
 scripts/
-  performance.sh                # Existing hyperfine vs Deno/Bun/Node
-  bench.sh                      # E2E perf suite runner (categorized)
+  performance.sh                # Legacy compatibility wrapper around bench.sh
+  bench.sh                      # E2E perf suite runner (categorized, RESULTS_DIR-aware)
+  http_load.py                  # HTTP server load driver with JSON latency output
+  check_perf_workloads.sh       # Fixture and script preflight for benchmark matrix
   profile.sh                    # Profiling helpers (samply, flamegraph, dhat, etc.)
+  perf_env.sh                   # Markdown environment capture for benchmark runs
 tests/
   performance/                  # JS benchmark scripts for E2E
+perf/
+  README.md                     # Artifact layout and evidence levels
+  workloads.md                  # 0.5.0 workload matrix and artifact paths
+  templates/                    # Environment and run-note templates
 ```
 
 ---
@@ -60,7 +67,10 @@ tests/
 ```bash
 make bench                      # Criterion micro-benchmarks
 make bench-compare              # A/B comparison vs baseline
+make perf-preflight             # Verify E2E/profiling fixtures and scripts
 make bench-e2e                  # Hyperfine end-to-end
+make bench-e2e-server           # Kedo HTTP server load workload
+bash scripts/perf_env.sh        # Capture benchmark environment as Markdown
 ```
 
 ### Profiling
@@ -68,6 +78,7 @@ make bench-e2e                  # Hyperfine end-to-end
 make flamegraph file=./tests/performance/benchmark.js
 make profile-samply file=./tests/performance/benchmark.js
 make profile-instruments file=./tests/performance/benchmark.js
+bash scripts/profile.sh --help
 ```
 
 ### Memory Analysis
@@ -81,6 +92,9 @@ make perf-stat file=./tests/performance/benchmark.js
 make perf-branch file=./tests/performance/benchmark.js
 make perf-cache file=./tests/performance/benchmark.js
 ```
+
+`make perf-preflight` verifies that these Makefile entry points remain present
+without running the profilers or requiring a linked KedoJS binary.
 
 ---
 
@@ -209,13 +223,15 @@ xcrun xctrace record --template 'Allocations' --launch ./target/release/kedo run
 **Why hyperfine:**
 - Statistical comparison across runtimes
 - Warmup runs, min-runs, export to JSON
-- Already set up in `scripts/performance.sh`
+- `scripts/bench.sh` is the maintained runner; `scripts/performance.sh` is a
+  compatibility wrapper around it.
 
 **Run:**
 ```bash
 make bench-e2e                  # Full E2E suite
 make bench-e2e-fetch            # Fetch-specific
 make bench-e2e-streams          # Streams-specific
+RESULTS_DIR=perf/$(date -u +%F)-baseline/hyperfine bash scripts/bench.sh all
 ```
 
 ---

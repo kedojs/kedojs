@@ -11,22 +11,39 @@ const _illegalConstructor = Symbol("[illegalConstructor]");
 const _headers = Symbol("[headers]");
 const _signal = Symbol("[signal]");
 
-const HTTP_METHODS = {
+const NORMALIZED_HTTP_METHODS = {
     DELETE: "DELETE",
     POST: "POST",
     GET: "GET",
     PUT: "PUT",
     OPTIONS: "OPTIONS",
-    PATCH: "PATCH",
     HEAD: "HEAD",
-    delete: "DELETE",
-    get: "GET",
-    options: "OPTIONS",
-    patch: "PATCH",
-    head: "HEAD",
-    post: "POST",
-    put: "PUT",
 };
+
+const FORBIDDEN_HTTP_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
+
+const HTTP_METHOD_TOKEN_REGEXP = /^[a-zA-Z0-9!#$%&'*+\-.^_`|~]+$/;
+
+function normalizeHTTPMethod(method: string): string {
+    if (!HTTP_METHOD_TOKEN_REGEXP.test(method)) {
+        throw new TypeError("Invalid method.");
+    }
+
+    const upperMethod = method.toUpperCase();
+    if (FORBIDDEN_HTTP_METHODS.has(upperMethod)) {
+        throw new TypeError("Invalid method.");
+    }
+
+    return (
+        NORMALIZED_HTTP_METHODS[
+            upperMethod as keyof typeof NORMALIZED_HTTP_METHODS
+        ] ?? method
+    );
+}
+
+function isSimpleHTTPMethod(method: string): boolean {
+    return method === "GET" || method === "HEAD" || method === "POST";
+}
 
 function isExtractedBody(body: any): body is ExtractedBody {
     return !(body instanceof Uint8Array);
@@ -61,6 +78,7 @@ export {
     _responseBody,
     _signal,
     decodedStreamToReadableStream,
-    HTTP_METHODS,
+    isSimpleHTTPMethod,
     isExtractedBody,
+    normalizeHTTPMethod,
 };

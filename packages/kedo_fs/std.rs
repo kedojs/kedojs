@@ -2,33 +2,70 @@ use std::io;
 
 use kedo_core::asyncify;
 
+/// Directory-entry metadata returned by `StdFileSystem::read_dir_evt`.
+///
+/// Paths are converted with `to_string_lossy`, so this type is suitable for the
+/// current JavaScript-facing string API but does not preserve non-UTF-8 paths
+/// losslessly.
 pub struct FsDirEntry {
+    /// Parent directory path for the entry.
     pub parent_path: String,
+    /// File name without the parent path.
     pub name: String,
+    /// Whether the entry metadata reports a directory.
     pub is_dir: bool,
+    /// Whether the entry metadata reports a regular file.
     pub is_file: bool,
+    /// Whether the entry metadata reports a symbolic link.
     pub is_symlink: bool,
 }
 
+/// Filesystem facade used by the KedoJS native filesystem ops.
+///
+/// The `*_evt` methods perform blocking standard-library filesystem calls on
+/// the caller thread. The `*_async_evt` methods clone their path/data inputs
+/// and dispatch the blocking work through `kedo_core::asyncify`, returning the
+/// original `io::Result` shape to the native callback layer.
 pub struct StdFileSystem;
 
 impl StdFileSystem {
+    /// Read a UTF-8 text file synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying `io::Error` for missing files, permissions,
+    /// invalid UTF-8, and other filesystem failures.
     pub fn read_file_evt(path: &str) -> io::Result<String> {
         let contents = std::fs::read_to_string(path)?;
         Ok(contents)
     }
 
+    /// Read a UTF-8 text file on the runtime blocking worker path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as `read_file_evt`.
     pub async fn read_file_async_evt(path: &str) -> io::Result<String> {
         let path = path.to_owned();
         let contents = asyncify(move || Self::read_file_evt(&path)).await?;
         Ok(contents)
     }
 
+    /// Write UTF-8 text to a file synchronously, creating or truncating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying `io::Error` from `std::fs::write`.
     pub fn write_file_evt(path: &str, data: &str) -> io::Result<()> {
         std::fs::write(path, data)?;
         Ok(())
     }
 
+    /// Write UTF-8 text to a file on the runtime blocking worker path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as `write_file_evt`.
     pub async fn write_file_async_evt(path: &str, data: &str) -> io::Result<()> {
         let path = path.to_owned();
         let data = data.to_owned();
@@ -36,6 +73,12 @@ impl StdFileSystem {
         Ok(())
     }
 
+    /// Read directory entries synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying `io::Error` for directory iteration or metadata
+    /// failures.
     pub fn read_dir_evt(path: &str) -> io::Result<Vec<FsDirEntry>> {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(path)? {
@@ -67,13 +110,26 @@ impl StdFileSystem {
         Ok(entries)
     }
 
+    /// Read directory entries on the runtime blocking worker path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as `read_dir_evt`.
     pub async fn read_dir_async_evt(path: &str) -> io::Result<Vec<FsDirEntry>> {
         let path = path.to_owned();
         let entries = asyncify(move || Self::read_dir_evt(&path)).await?;
         Ok(entries)
     }
 
-    /// remove file, directory, or symlink
+    /// Remove a file, directory, or symlink synchronously.
+    ///
+    /// Directories require `recursive` unless they are empty. Symlink removal is
+    /// currently supported on Unix through `remove_file`; non-Unix platforms
+    /// report an unsupported symlink removal error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying `io::Error` for metadata and removal failures.
     pub fn remove_evt(path: &str, recursive: bool) -> io::Result<()> {
         // check type of file
         let metadata = std::fs::metadata(path)?;
@@ -106,6 +162,11 @@ impl StdFileSystem {
         Ok(())
     }
 
+    /// Remove a path on the runtime blocking worker path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as `remove_evt`.
     pub async fn remove_async_evt(path: &str, recursive: bool) -> io::Result<()> {
         let path = path.to_owned();
         asyncify(move || Self::remove_evt(&path, recursive)).await?;

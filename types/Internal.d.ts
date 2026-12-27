@@ -18,6 +18,7 @@ type HttpRequest = {
     source?: Uint8Array | null;
     signal?: import("@kedo:op/web").InternalSignal;
     redirect?: number;
+    keep_alive?: boolean;
     readonly header_list: [string, string][];
     readonly method: string;
     readonly url: string;
@@ -40,6 +41,7 @@ type OnErrorHandler = (
 type InternalServerOptions = {
     hostname: string;
     port: number;
+    keyFormat?: "pem" | "der";
     key?: string;
     cert?: string;
     signal?: import("@kedo:op/web").InternalSignal;
@@ -228,7 +230,7 @@ declare module "@kedo:op/fs" {
     ): void;
     export function op_fs_read_dir(
         path: string,
-        callback: OpStyleCallback<DirEntry>,
+        callback: OpStyleCallback<DirEntry[]>,
     ): void;
     export function op_fs_remove(
         path: string,

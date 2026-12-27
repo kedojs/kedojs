@@ -1,20 +1,15 @@
 import { ReadableStream } from "@kedo/stream";
 
 const encoder = new TextEncoder();
+const dataFile = "tests/filesystem/data.txt";
+const tempFile = (name) => `tests/filesystem/${name}`;
 
 // async function readFiles() {
 //   const random = `${Math.random()}-${Math.random()}-${new Date().getTime()}`;
-//   const content = await Kedo.readFile(
-//     "/Users/kcaicedo/Documents/Projects/kedojs/local/examples/fs/data.txt",
-//   );
-//   await Kedo.writeFile(
-//     `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-kedo-${random}.txt`,
-//     content,
-//   );
-//   await Kedo.remove(
-//     `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-kedo-${random}.txt`,
-//     false,
-//   );
+//   const output = tempFile(`data-kedo-${random}.txt`);
+//   const content = await Kedo.readFile(dataFile);
+//   await Kedo.writeFile(output, content);
+//   await Kedo.remove(output, false);
 // }
 
 async function testServerListen() {

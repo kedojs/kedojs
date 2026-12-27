@@ -47,7 +47,7 @@ declare module "@kedo/ds" {
      * @property size
      * Returns the current number of elements in the queue.
      */
-    class Queue<T> {
+    export class Queue<T> {
         constructor();
         enqueue(value: T): void;
         dequeue(): T;
@@ -100,7 +100,7 @@ declare module "@kedo/ds" {
      * Returns the current number of objects in the set that have not been garbage-collected.
      * @returns The number of objects actively referenced.
      */
-    class IterableWeakSet<T extends object> {
+    export class IterableWeakSet<T extends object> {
         constructor();
         add(value: T): IterableWeakSet<T>;
         delete(value: T): boolean;

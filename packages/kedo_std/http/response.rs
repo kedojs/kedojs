@@ -5,11 +5,20 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::{header::HeaderMap, StatusCode, Uri};
 use std::borrow::Cow;
 
+/// Body content for HTTP responses.
+///
+/// Byte bodies are owned and immediately replayable. Stream bodies are owned by
+/// the response and are consumed when the response is converted into Hyper's
+/// body type.
 #[derive(Debug)]
 pub enum ResponseBody {
+    /// No response body.
     None,
+    /// Owned response bytes.
     Bytes(Bytes),
+    /// Incoming stream that has been decoded according to response headers.
     DecodedStream(StreamDecoder),
+    /// Internal stream encoded for an outgoing server response.
     EncodedStream(StreamEncoder),
 }
 
@@ -60,6 +69,11 @@ impl TryInto<hyper::Response<HttpBody>> for HttpResponse {
     }
 }
 
+/// HTTP response representation used by KedoJS fetch and server code.
+///
+/// The response owns its body. Calling `take_body` consumes that body slot and
+/// replaces it with `ResponseBody::None`, which prevents accidental double
+/// reads of stream-backed responses.
 #[derive(Debug)]
 pub struct HttpResponse {
     /// The URLs involved in this response (including redirects)
@@ -193,7 +207,10 @@ impl HttpResponse {
     }
 }
 
-/// Builder for HttpResponse
+/// Builder for `HttpResponse`.
+///
+/// Defaults to `200 OK`, empty headers, not aborted, no body, and no URL
+/// history.
 #[derive(Debug, Default)]
 pub struct HttpResponseBuilder {
     urls: Option<Vec<Uri>>,
@@ -278,7 +295,7 @@ impl HttpResponseBuilder {
     /// Build the HTTP response
     pub fn build(self) -> Result<HttpResponse, &'static str> {
         let mut response = HttpResponse {
-            urls: self.urls.unwrap_or_else(Vec::new),
+            urls: self.urls.unwrap_or_default(),
             status: self.status.ok_or("Status code is required")?,
             headers: self.headers.unwrap_or_default(),
             aborted: self.aborted.unwrap_or(false),

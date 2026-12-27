@@ -744,6 +744,136 @@ const readableStreamFromIterable = <T>(
     return stream;
 };
 
+const cloneTeeChunk = (chunk: any): any => {
+    if (chunk instanceof ArrayBuffer) {
+        return chunk.slice(0);
+    }
+
+    if (ArrayBuffer.isView(chunk)) {
+        const buffer = (chunk.buffer as ArrayBuffer).slice(0);
+
+        if (chunk instanceof DataView) {
+            return new DataView(buffer, chunk.byteOffset, chunk.byteLength);
+        }
+
+        const constructor = (chunk as any).constructor;
+        return new constructor(buffer, chunk.byteOffset, (chunk as any).length);
+    }
+
+    return chunk;
+};
+
+const readableStreamTee = (
+    stream: ReadableStream,
+    cloneForBranch2 = false,
+): [ReadableStream, ReadableStream] => {
+    if (!isReadableStream(stream)) {
+        throw new TypeError(
+            "ReadableStream.tee can only be used on a ReadableStream instance",
+        );
+    }
+
+    if (isReadableStreamLocked(stream)) {
+        throw new TypeError("Stream is locked");
+    }
+
+    if (stream[_controller] instanceof ReadableByteStreamController) {
+        throw new TypeError(
+            "ReadableStream.tee for byte streams is not supported yet",
+        );
+    }
+
+    const reader = acquireReadableStreamDefaultReader(stream);
+    let controller1!: ReadableStreamDefaultController;
+    let controller2!: ReadableStreamDefaultController;
+    let canceled1 = false;
+    let canceled2 = false;
+    let reason1: any;
+    let reason2: any;
+    let reading = false;
+    let readAgain = false;
+
+    const cancelOriginalIfNeeded = (): Promise<void> => {
+        if (!canceled1 || !canceled2) {
+            return Promise.resolve(undefined);
+        }
+
+        return reader.cancel([reason1, reason2]).then(() => undefined);
+    };
+
+    const pull = (): Promise<void> => {
+        if (reading) {
+            readAgain = true;
+            return Promise.resolve(undefined);
+        }
+
+        reading = true;
+        return reader
+            .read()
+            .then(({ value, done }) => {
+                reading = false;
+
+                if (done) {
+                    if (!canceled1) controller1.close();
+                    if (!canceled2) controller2.close();
+                    return undefined;
+                }
+
+                let branch2Value = value;
+                if (cloneForBranch2 && !canceled2) {
+                    try {
+                        branch2Value = cloneTeeChunk(value);
+                    } catch (error) {
+                        if (!canceled1) controller1.error(error);
+                        if (!canceled2) controller2.error(error);
+                        return reader.cancel(error).then(() => undefined);
+                    }
+                }
+
+                if (!canceled1) controller1.enqueue(value);
+                if (!canceled2) controller2.enqueue(branch2Value);
+
+                if (readAgain) {
+                    readAgain = false;
+                    return pull();
+                }
+
+                return undefined;
+            })
+            .catch((error) => {
+                reading = false;
+                if (!canceled1) controller1.error(error);
+                if (!canceled2) controller2.error(error);
+            });
+    };
+
+    const branch1 = new ReadableStream({
+        start(controller) {
+            controller1 = controller;
+        },
+        pull,
+        cancel(reason) {
+            canceled1 = true;
+            reason1 = reason;
+            return cancelOriginalIfNeeded();
+        },
+    });
+
+    const branch2 = new ReadableStream({
+        start(controller) {
+            controller2 = controller;
+        },
+        pull,
+        cancel(reason) {
+            canceled2 = true;
+            reason2 = reason;
+            return cancelOriginalIfNeeded();
+        },
+    });
+
+    return [branch1, branch2];
+};
+
 //x https://streams.spec.whatwg.org/#acquire-readable-stream-reader
 const acquireReadableStreamDefaultReader = (
     stream: ReadableStream,
@@ -968,6 +1098,10 @@ class ReadableStream {
             return Promise.reject(new TypeError("Stream is locked"));
         // 2. Return ! ReadableStreamCancel(this, reason).
         return readableStreamCancel(this, reason);
+    }
+
+    tee(): [ReadableStream, ReadableStream] {
+        return readableStreamTee(this);
     }
 
     static from<T>(
@@ -3253,6 +3387,7 @@ export {
     ReadableStreamBYOBRequest,
     readableStreamClose,
     readableStreamCloseByteController,
+    readableStreamTee,
     ReadableStreamDefaultController,
     ReadableStreamDefaultReader,
     readableStreamEnqueue,

@@ -96,23 +96,39 @@ declare type BodyInit =
     | import("@kedo/stream").ReadableStream
     | string;
 
+declare type ServeListenInfo = {
+    hostname: string;
+    port: number;
+    key?: string;
+    cert?: string;
+};
+
 declare type ServeOptions = {
     hostname?: string;
     port?: number;
     signal?: import("@kedo:int/std/web").AbortSignal;
-    onListen?: (args: any) => void;
+    onListen?: (args: ServeListenInfo) => void;
+    onError?: OnErrorHandler;
     handler?: ServerHandler;
 };
 
 declare type TlsCertificate = {
-    keyFormat: "pem" | "der";
+    keyFormat?: "pem";
     key: string;
     cert: string;
 };
 
 declare type ServerHandler = (
     request: import("@kedo:int/std/web").Request,
-) => Promise<import("@kedo:int/std/web").Response>;
+) =>
+    | import("@kedo:int/std/web").Response
+    | Promise<import("@kedo:int/std/web").Response>;
+
+declare type OnErrorHandler = (
+    error: any,
+) =>
+    | import("@kedo:int/std/web").Response
+    | Promise<import("@kedo:int/std/web").Response>;
 
 type HeadersInit =
     | import("@kedo:int/std/web").Headers
@@ -132,7 +148,7 @@ interface RequestInit {
     referrer?: string;
     referrerPolicy?: ReferrerPolicy;
     mode?: RequestMode;
-    requestCredentials?: RequestCredentials;
+    credentials?: RequestCredentials;
     cache?: RequestCache;
     redirect?: RequestRedirect;
     integrity?: string;
@@ -140,23 +156,24 @@ interface RequestInit {
     signal?: import("@kedo:int/std/web").AbortSignal | null;
     duplex?: RequestDuplex;
     priority?: RequestPriority;
+    window?: null;
 }
 
 interface IRequest {
     url: string;
     method: string;
-    headers: Headers;
+    headers: import("@kedo:int/std/web").Headers;
     referrer: string;
-    // referrerPolicy: ReferrerPolicy;
+    referrerPolicy: ReferrerPolicy;
     mode: RequestMode;
     credentials: RequestCredentials;
     cache: RequestCache;
     redirect: RequestRedirect;
-    // integrity: string;
+    integrity: string;
     keepalive: boolean;
-    signal: AbortSignal;
+    signal: import("@kedo:int/std/web").AbortSignal;
     duplex: string;
-    body: ReadableStream | null;
+    body: import("@kedo/stream").ReadableStream | null;
     bodyUsed: boolean;
     bytes(): Promise<Uint8Array>;
     text(): Promise<string>;
@@ -172,10 +189,12 @@ interface IResponse {
     status: number;
     ok: boolean;
     statusText: string;
-    headers: Headers;
+    headers: import("@kedo:int/std/web").Headers;
     clone(): Response;
-    body: ReadableStream | null;
+    body: import("@kedo/stream").ReadableStream | null;
+    bodyUsed: boolean;
     arrayBuffer(): Promise<ArrayBuffer>;
+    bytes(): Promise<Uint8Array>;
     json(): Promise<any>;
     text(): Promise<string>;
 }
@@ -198,7 +217,8 @@ declare module "@kedo/web" {
 }
 
 declare module "@kedo:int/std/web" {
-    import { EventTarget } from "@kedo/events";
+    import { EventListener, EventTarget } from "@kedo/events";
+    import { ReadableStream } from "@kedo/stream";
     type ForEachCallback = (
         value: string,
         name: string,
@@ -230,7 +250,7 @@ declare module "@kedo:int/std/web" {
      * ```
      */
     class Headers {
-        constructor(init: HeadersInit);
+        constructor(init?: HeadersInit | null);
         append(name: string, value: string): void;
         delete(name: string): void;
         get(name: string): string | null;
@@ -657,7 +677,6 @@ declare module "@kedo:int/std/web" {
         unsafeRequestFlag?: boolean;
         body: Uint8Array | ExtractedBody | null;
         keepalive: boolean;
-        priority: RequestPriority;
         origin: string;
         referrer: string;
         referrerPolicy: ReferrerPolicy;
@@ -665,13 +684,11 @@ declare module "@kedo:int/std/web" {
         useCORSPreflightFlag?: boolean;
         redirect: RequestRedirect;
         cache: RequestCache;
-        integrity: string;
         credentials: RequestCredentials;
-        initiatorType?: "fetch";
+        integrity: string;
         urlList: URL[];
         currentURL: URL;
         redirectCount: number;
-        responseTainting: ResponseTainting;
         done?: boolean;
         timingAllowFailedFlag?: boolean;
     };
@@ -702,14 +719,21 @@ declare module "@kedo:int/std/web" {
         get headers(): Headers;
         get destination(): RequestDestination;
         get referrer(): string;
-        // get referrerPolicy(): ReferrerPolicy;
+        get referrerPolicy(): ReferrerPolicy;
         get mode(): RequestMode;
         get cache(): RequestCache;
         get redirect(): RequestRedirect;
-        // get integrity(): string;
+        get integrity(): string;
         get keepalive(): boolean;
         get signal(): AbortSignal;
-        get duplex(): string;
+        get duplex(): RequestDuplex;
+        get credentials(): RequestCredentials;
+        get body(): ReadableStream | null;
+        get bodyUsed(): boolean;
+        bytes(): Promise<Uint8Array>;
+        text(): Promise<string>;
+        json(): Promise<any>;
+        arrayBuffer(): Promise<ArrayBuffer>;
         clone(): Request;
     }
 
@@ -717,7 +741,7 @@ declare module "@kedo:int/std/web" {
         constructor(body?: BodyInit | null, init?: ResponseInit);
         static json(data: any, init?: ResponseInit): Response;
         static error(): Response;
-        static redirect(url: string, status: number): Response;
+        static redirect(url: string, status?: number): Response;
         get type(): ResponseType;
         get url(): string;
         get redirected(): boolean;
@@ -725,6 +749,12 @@ declare module "@kedo:int/std/web" {
         get ok(): boolean;
         get statusText(): string;
         get headers(): Headers;
+        get body(): ReadableStream | null;
+        get bodyUsed(): boolean;
+        bytes(): Promise<Uint8Array>;
+        text(): Promise<string>;
+        json(): Promise<any>;
+        arrayBuffer(): Promise<ArrayBuffer>;
         clone(): Response;
     }
 

@@ -1,4 +1,5 @@
 use hyper::Uri;
+use std::error::Error;
 
 /// build a basic auth string from a username and password
 /// https://developer.mozilla.org/en-US/docs/Web/HTTP/Authentication
@@ -16,7 +17,8 @@ pub fn basic_auth(username: &str, password: Option<&str>) -> String {
         }
     }
 
-    String::from_utf8(buf).expect("Failed to encode basic auth")
+    String::from_utf8(buf)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 /// remove the username and password from the URL and return a new URL
@@ -24,21 +26,21 @@ pub fn basic_auth(username: &str, password: Option<&str>) -> String {
 /// e.g: http://username:password@localhost:8080 -> http://localhost:8080
 /// if the URL does not contain a username and password, the URL is returned
 /// if authority is None, return the URL
-pub(crate) fn remove_credentials(url: &Uri) -> Uri {
+pub(crate) fn remove_credentials(url: &Uri) -> Result<Uri, Box<dyn Error>> {
     let mut parts = url.clone().into_parts();
 
     if let Some(authority) = &parts.authority {
         if authority.as_str().contains('@') {
             let new_authority = authority
                 .as_str()
-                .split('@')
-                .last()
-                .expect("Failed to split authority");
-            parts.authority = Some(new_authority.parse().unwrap());
+                .rsplit('@')
+                .next()
+                .unwrap_or(authority.as_str());
+            parts.authority = Some(new_authority.parse()?);
         }
     }
 
-    Uri::from_parts(parts).expect("Failed to build URI without credentials")
+    Ok(Uri::from_parts(parts)?)
 }
 
 /// Check the request URL for a "username:password" type authority, and if
@@ -46,8 +48,8 @@ pub(crate) fn remove_credentials(url: &Uri) -> Uri {
 pub(crate) fn extract_authority(url: &Uri) -> Option<(String, Option<String>)> {
     let authority = url.authority();
 
-    if let Some(_) = authority {
-        let (username, password) = uri_credentials(&url);
+    if authority.is_some() {
+        let (username, password) = uri_credentials(url);
         if let Some(username) = username {
             return Some((username, password));
         }
@@ -62,7 +64,9 @@ pub(crate) fn extract_authority(url: &Uri) -> Option<(String, Option<String>)> {
 fn uri_credentials(url: &Uri) -> (Option<String>, Option<String>) {
     use percent_encoding::percent_decode;
 
-    let authority = url.authority().expect("authority is None");
+    let Some(authority) = url.authority() else {
+        return (None, None);
+    };
     if !authority.as_str().contains('@') {
         return (None, None);
     }
@@ -151,31 +155,31 @@ mod tests {
 
     #[test]
     fn test_extract_authority() {
-        let mut url = Uri::from_static("http://username:kevin%20meng@localhost:8080");
-        let (username, password) = extract_authority(&mut url).unwrap();
+        let url = Uri::from_static("http://username:kevin%20meng@localhost:8080");
+        let (username, password) = extract_authority(&url).unwrap();
         assert_eq!(username, "username");
         assert_eq!(password, Some("kevin meng".to_string()));
 
-        let mut url = Uri::from_static("http://username@localhost:8080");
-        let (username, password) = extract_authority(&mut url).unwrap();
+        let url = Uri::from_static("http://username@localhost:8080");
+        let (username, password) = extract_authority(&url).unwrap();
         assert_eq!(username, "username");
         assert_eq!(password, None);
 
-        let mut url = Uri::from_static("http://localhost:8080");
-        let credentials = extract_authority(&mut url);
+        let url = Uri::from_static("http://localhost:8080");
+        let credentials = extract_authority(&url);
         assert_eq!(credentials, None);
 
-        let mut url = Uri::from_static("http://@localhost:8080");
-        let credentials = extract_authority(&mut url);
+        let url = Uri::from_static("http://@localhost:8080");
+        let credentials = extract_authority(&url);
         assert_eq!(credentials, None);
 
-        let mut url = Uri::from_static("http://%20:@localhost:8080");
-        let (username, password) = extract_authority(&mut url).unwrap();
+        let url = Uri::from_static("http://%20:@localhost:8080");
+        let (username, password) = extract_authority(&url).unwrap();
         assert_eq!(username, " ".to_string());
         assert_eq!(password, None);
 
-        let mut url = Uri::from_static("http://super:@localhost:8080");
-        let (username, password) = extract_authority(&mut url).unwrap();
+        let url = Uri::from_static("http://super:@localhost:8080");
+        let (username, password) = extract_authority(&url).unwrap();
         assert_eq!(username, "super".to_string());
         assert_eq!(password, None);
     }
@@ -183,27 +187,27 @@ mod tests {
     #[test]
     fn test_remove_credentials() {
         let url = Uri::from_static("http://username:kevin%20meng@localhost:8080");
-        let new_url = remove_credentials(&url);
+        let new_url = remove_credentials(&url).unwrap();
         assert_eq!(new_url, Uri::from_static("http://localhost:8080"));
 
         let url = Uri::from_static("http://username@localhost:8080");
-        let new_url = remove_credentials(&url);
+        let new_url = remove_credentials(&url).unwrap();
         assert_eq!(new_url, Uri::from_static("http://localhost:8080"));
 
         let url = Uri::from_static("http://localhost:8080");
-        let new_url = remove_credentials(&url);
+        let new_url = remove_credentials(&url).unwrap();
         assert_eq!(new_url, Uri::from_static("http://localhost:8080"));
 
         let url = Uri::from_static("http://@localhost:8080");
-        let new_url = remove_credentials(&url);
+        let new_url = remove_credentials(&url).unwrap();
         assert_eq!(new_url, Uri::from_static("http://localhost:8080"));
 
         let url = Uri::from_static("http://%20:@localhost:8080");
-        let new_url = remove_credentials(&url);
+        let new_url = remove_credentials(&url).unwrap();
         assert_eq!(new_url, Uri::from_static("http://localhost:8080"));
 
         let url = Uri::from_static("http://super:@localhost:8080");
-        let new_url = remove_credentials(&url);
+        let new_url = remove_credentials(&url).unwrap();
         assert_eq!(new_url, Uri::from_static("http://localhost:8080"));
     }
 }

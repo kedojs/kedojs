@@ -4,46 +4,40 @@ use crate::{
     HttpRequestResource,
 };
 use futures::future::poll_fn;
-use kedo_core::{downcast_state, enqueue_job, native_job, ClassTable, NativeJob};
+use kedo_core::{enqueue_job, native_job, try_state, ClassTable, NativeJob};
 use kedo_macros::js_class;
 use kedo_std::{
     BufferChannelReader, HttpConfig, HttpRequest, HttpRequestEvent, HttpResponse,
     HttpResponseChannel, HttpServer, HttpServerBuilder, HttpSocketAddr, StreamError,
     UnboundedBufferChannelReader,
 };
-use kedo_utils::{downcast_ref_mut, js_error, js_error_typ, js_undefined};
+use kedo_utils::{
+    downcast_ref_mut, js_error, js_error_typ, js_undefined, InFlightPrivateData,
+    OneShotPrivateData,
+};
 use rust_jsc::{
-    callback, class::ClassError, constructor, JSClass, JSClassAttribute, JSContext,
-    JSError, JSFunction, JSObject, JSResult, JSValue,
+    callback, class::ClassError, constructor, CallbackContext, ConstructorObject,
+    JSClass, JSClassAttribute, JSContext, JSError, JSFunction, JSObject, JSResult,
+    JSValue, ProtectedObject,
 };
-use std::{
-    net::{SocketAddr, ToSocketAddrs},
-    vec,
-};
+use std::net::{SocketAddr, ToSocketAddrs};
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 
 struct ServerOptions {
-    port: u16,
-    hostname: String,
     address: SocketAddr,
-    key: Option<String>,
-    cert: Option<String>,
+    tls: Option<ServerTlsOptions>,
+}
+
+struct ServerTlsOptions {
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
 }
 
 impl ServerOptions {
-    fn from_value(value: &JSValue, ctx: &JSContext) -> JSResult<Self> {
-        let value = value.as_object()?;
-        let port = value.get_property("port")?.as_number()? as u16;
+    fn from_object(value: &JSObject, ctx: &JSContext) -> JSResult<Self> {
+        let port = Self::port_from_object(value, ctx)?;
         let hostname = value.get_property("hostname")?.as_string()?.to_string();
-        let key = value
-            .get_property("key")
-            .and_then(|v| v.as_string())
-            .ok()
-            .map(|s| s.to_string());
-        let cert = value
-            .get_property("cert")
-            .and_then(|v| v.as_string())
-            .ok()
-            .map(|s| s.to_string());
+        let tls = Self::tls_from_object(value, ctx)?;
 
         let mut parsed_hostname = match (hostname.clone(), port).to_socket_addrs() {
             Ok(parsed) => parsed,
@@ -59,25 +53,136 @@ impl ServerOptions {
             None => return Err(JSError::new_typ(ctx, "Failed to parse hostname")?),
         };
 
-        Ok(Self {
-            port,
-            hostname,
-            address,
-            key,
-            cert,
-            // handler,
-        })
+        Ok(Self { address, tls })
     }
 
     fn address(&self) -> SocketAddr {
         self.address
     }
+
+    fn into_tls(self) -> Option<ServerTlsOptions> {
+        self.tls
+    }
+
+    fn optional_string(value: &JSObject, property: &str) -> JSResult<Option<String>> {
+        let property_value = value.get_property(property)?;
+        if property_value.is_undefined() || property_value.is_null() {
+            return Ok(None);
+        }
+
+        Ok(Some(property_value.as_string()?.to_string()))
+    }
+
+    fn port_from_object(value: &JSObject, ctx: &JSContext) -> JSResult<u16> {
+        let port = value.get_property("port")?.as_number()?;
+        if !port.is_finite()
+            || port.fract() != 0.0
+            || port < 0.0
+            || port > u16::MAX as f64
+        {
+            return Err(JSError::new_typ(
+                ctx,
+                "Kedo.serve port must be an integer between 0 and 65535",
+            )?);
+        }
+
+        Ok(port as u16)
+    }
+
+    fn tls_from_object(
+        value: &JSObject,
+        ctx: &JSContext,
+    ) -> JSResult<Option<ServerTlsOptions>> {
+        let key = Self::optional_string(value, "key")?;
+        let cert = Self::optional_string(value, "cert")?;
+
+        let (key, cert) = match (key, cert) {
+            (Some(key), Some(cert)) => (key, cert),
+            (None, None) => return Ok(None),
+            _ => {
+                return Err(JSError::new_typ(
+                    ctx,
+                    "Both TLS key and certificate are required",
+                )?)
+            }
+        };
+
+        let key_format = Self::optional_string(value, "keyFormat")?
+            .unwrap_or_else(|| "pem".to_string());
+        if key_format != "pem" {
+            return Err(JSError::new_typ(
+                ctx,
+                "Kedo.serve TLS currently supports PEM key/cert strings only",
+            )?);
+        }
+
+        let certs = match CertificateDer::pem_slice_iter(cert.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(certs) if !certs.is_empty() => certs,
+            Ok(_) => {
+                return Err(JSError::new_typ(
+                    ctx,
+                    "TLS certificate PEM did not contain any certificates",
+                )?)
+            }
+            Err(err) => {
+                return Err(JSError::new_typ(
+                    ctx,
+                    format!("Failed to parse TLS certificate PEM: {}", err),
+                )?)
+            }
+        };
+
+        let key = match PrivateKeyDer::from_pem_slice(key.as_bytes()) {
+            Ok(key) => key,
+            Err(err) => {
+                return Err(JSError::new_typ(
+                    ctx,
+                    format!("Failed to parse TLS private key PEM: {}", err),
+                )?)
+            }
+        };
+
+        Ok(Some(ServerTlsOptions { certs, key }))
+    }
 }
 
-/// | ---------------------- UnboundedBufferChannelReader ---------------------- |
+fn request_event_to_object(
+    ctx: &JSContext,
+    mut event: HttpRequestEvent,
+) -> JSResult<JSObject> {
+    let state = try_state(ctx)?;
+    let classes = state.classes();
+    let sender = match event.channel.take() {
+        Some(sender) => sender,
+        None => return Err(js_error_typ!(ctx, "[Op:ReadRequestEvent] Sender missing")),
+    };
+
+    let request_class = match classes.get::<HttpRequestResource>() {
+        Some(class) => class,
+        None => return Err(js_error_typ!(ctx, "HttpRequestResource class not found")),
+    };
+    let sender_class = match classes.get::<RequestEventResource>() {
+        Some(class) => class,
+        None => return Err(js_error_typ!(ctx, "RequestEventResource class not found")),
+    };
+    let request_object =
+        request_class.object::<HttpRequest>(ctx, Some(HttpRequest::new(event.req)));
+    let sender_object = sender_class.object::<HttpResponseChannel>(ctx, Some(sender));
+
+    let object = JSObject::new(ctx);
+    object.set_property("request", &request_object, Default::default())?;
+    object.set_property("sender", &sender_object, Default::default())?;
+    Ok(object)
+}
+
+/// JavaScript-visible reader for pending HTTP request events.
 ///
-/// This class is used to create a JS object that wraps a channel with the upcoming
-/// request events.
+/// The private data is an `UnboundedBufferChannelReader<HttpRequestEvent>`.
+/// Synchronous reads borrow it directly; async reads take and restore it through
+/// `InFlightPrivateData` so the JS object remains protected while the read is
+/// pending.
 #[js_class(
     resource = UnboundedBufferChannelReader<HttpRequestEvent>,
     proto = "NetworkBufferChannelReaderPrototype",
@@ -85,27 +190,20 @@ impl ServerOptions {
 pub struct NetworkBufferChannelReaderResource {}
 
 #[callback]
-fn op_read_request_event(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
-    reader: JSObject,
-) -> JSResult<JSValue> {
-    let state = downcast_state(&ctx);
-    // SAFETY: try_read requires &mut self
-    let event = match unsafe {
-        downcast_ref_mut::<UnboundedBufferChannelReader<HttpRequestEvent>>(&reader)
-    } {
-        Some(reader) => reader.try_read(),
-        None => {
-            return Err(js_error_typ!(
-                &ctx,
-                "[Op:ReadRequestEvent] Invalid resource object"
-            ))
-        }
-    };
+fn op_read_request_event(ctx: CallbackContext, reader: JSObject) -> JSResult<JSValue> {
+    let event =
+        match downcast_ref_mut::<UnboundedBufferChannelReader<HttpRequestEvent>>(&reader)
+        {
+            Some(mut reader) => reader.try_read(),
+            None => {
+                return Err(js_error_typ!(
+                    &ctx,
+                    "[Op:ReadRequestEvent] Invalid resource object"
+                ))
+            }
+        };
 
-    let mut event = match event {
+    let event = match event {
         Ok(event) => event,
         Err(err) => match err {
             StreamError::Closed | StreamError::Empty => {
@@ -120,109 +218,76 @@ fn op_read_request_event(
         },
     };
 
-    let classes = state.classes();
-    let sender = event.channel.take().expect("Failed to take sender");
-
-    let request_object = classes
-        .get::<HttpRequestResource>()
-        .expect("HttpRequestResource class not found")
-        .object::<HttpRequest>(&ctx, Some(HttpRequest::new(event.req)));
-    let sender_object = classes
-        .get::<RequestEventResource>()
-        .expect("RequestEventResource class not found")
-        .object::<HttpResponseChannel>(&ctx, Some(sender));
-
-    let object = JSObject::new(&ctx);
-    object.set_property("request", &request_object, Default::default())?;
-    object.set_property("sender", &sender_object, Default::default())?;
-    Ok(object.into())
+    Ok(request_event_to_object(&ctx, event)?.into())
 }
 
 #[callback]
 fn op_read_async_request_event(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
+    ctx: CallbackContext,
     reader: JSObject,
-    callback: JSObject,
-) -> JSResult<JSValue> {
-    let state = downcast_state(&ctx);
-    reader.protect();
-    // SAFETY: We take ownership during async work and restore before callback return.
-    let mut reader_state = match unsafe {
-        reader.take_private_data::<UnboundedBufferChannelReader<HttpRequestEvent>>()
-    } {
-        Some(stream_reader) => stream_reader,
-        None => {
+    callback: JSFunction,
+) -> JSResult<()> {
+    let state = try_state(&ctx)?;
+    let mut reader_state: InFlightPrivateData<
+        UnboundedBufferChannelReader<HttpRequestEvent>,
+    > = match InFlightPrivateData::take(reader) {
+        Ok(stream_reader) => stream_reader,
+        Err(error) => {
             return Err(js_error_typ!(
                 &ctx,
-                "[Op:ReadRequestEvent] Invalid resource object"
+                format!("[Op:ReadRequestEvent] Invalid resource object: {error}")
             ))
         }
     };
 
-    callback.protect();
+    let callback = ProtectedObject::new(callback.into());
 
     enqueue_job!(state, async move {
-        let event = reader_state.read().await;
+        let Some(reader_state_inner) = reader_state.data_mut() else {
+            return native_job!("op_read_async_request_event", move |ctx| {
+                Err(js_error_typ!(
+                    &ctx,
+                    "[Op:ReadRequestEvent] Resource state missing"
+                ))
+            });
+        };
+        let event = reader_state_inner.read().await;
 
         native_job!("op_read_async_request_event", move |ctx| {
-            // SAFETY: restoring ownership back to the same JS object.
-            let restored = unsafe { reader.set_private_data(reader_state) };
-            if !restored {
-                reader.unprotect();
-                callback.unprotect();
+            if let Err(error) = reader_state.restore() {
                 return Err(js_error_typ!(
                     &ctx,
-                    "[Op:ReadRequestEvent] Failed to restore resource state"
+                    format!(
+                        "[Op:ReadRequestEvent] Failed to restore resource state: {error}"
+                    )
                 ));
             }
 
-            let state = downcast_state(&ctx);
-            let classes = state.classes();
-            let mut event = match event {
+            let event = match event {
                 Ok(event) => event,
                 Err(err) => match err {
                     StreamError::Closed | StreamError::Empty => {
                         let _ = callback.call(
                             None,
-                            &[js_undefined!(&ctx), JSValue::number(&ctx, err.into())],
+                            &[js_undefined!(&ctx), JSValue::number(ctx, err.into())],
                         )?;
-                        reader.unprotect();
-                        callback.unprotect();
                         return Ok(());
                     }
                     _ => {
                         let _ = callback
                             .call(None, &[js_error!(ctx, format!("{}", err)).into()])?;
-                        reader.unprotect();
-                        callback.unprotect();
                         return Ok(());
                     }
                 },
             };
 
-            let sender = event.channel.take().expect("Failed to take sender");
-            let request_object = classes
-                .get::<HttpRequestResource>()
-                .expect("HttpRequestResource class not found")
-                .object::<HttpRequest>(&ctx, Some(HttpRequest::new(event.req)));
-            let sender_object = classes
-                .get::<RequestEventResource>()
-                .expect("RequestEventResource class not found")
-                .object::<HttpResponseChannel>(&ctx, Some(sender));
-
-            let object = JSObject::new(&ctx);
-            object.set_property("request", &request_object, Default::default())?;
-            object.set_property("sender", &sender_object, Default::default())?;
+            let object = request_event_to_object(ctx, event)?;
             let _ = callback.call(None, &[js_undefined!(&ctx), object.into()])?;
-            reader.unprotect();
-            callback.unprotect();
             Ok(())
         })
     });
 
-    Ok(js_undefined!(&ctx))
+    Ok(())
 }
 
 async fn handle_server_shutdown(
@@ -239,7 +304,7 @@ async fn handle_server_shutdown(
         }
         _ = poll_fn(move |cx| {
             if let Some(sig) = signal.as_mut() {
-                return sig.poll_signal(cx)
+                sig.poll_signal(cx)
             } else {
                 // Never resolves if no signal is provided
                 std::task::Poll::Pending
@@ -255,50 +320,67 @@ async fn handle_server_shutdown(
 
 #[callback]
 fn op_internal_start_server(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
-    options_args: JSValue,
-    callback: JSObject,
-) -> JSResult<JSValue> {
-    callback.protect();
-    let options = ServerOptions::from_value(&options_args, &ctx)?;
-    let signal = options_args.as_object()?.get_property("signal")?;
+    ctx: CallbackContext,
+    options_args: JSObject,
+    callback: JSFunction,
+) -> JSResult<()> {
+    let callback = ProtectedObject::new(callback.into());
+    let options = ServerOptions::from_object(&options_args, &ctx)?;
+    let signal = options_args.get_property("signal")?;
     let mut internal_signal = None;
     if !signal.is_null() && signal.is_object() {
         let signal = signal.as_object()?;
-        signal.protect();
 
-        internal_signal = match unsafe { downcast_ref_mut::<InternalSignal>(&signal) } {
-            Some(internal) => internal.get_signal(),
-            None => return Err(js_error!(&ctx, "Invalid Signal Object").into()),
+        internal_signal = match downcast_ref_mut::<InternalSignal>(&signal) {
+            Some(mut internal) => internal.get_signal(),
+            None => return Err(js_error!(&ctx, "Invalid Signal Object")),
         };
     }
 
-    let server = HttpServerBuilder::new(HttpSocketAddr::IpSocket(options.address()))
-        .config(HttpConfig::default())
-        .bind();
+    let address = options.address();
+    let mut server_builder = HttpServerBuilder::new(HttpSocketAddr::IpSocket(address))
+        .config(HttpConfig::default());
+    if let Some(tls) = options.into_tls() {
+        server_builder = match server_builder.tls_config(tls.certs, tls.key) {
+            Ok(builder) => builder,
+            Err(err) => {
+                return Err(js_error_typ!(
+                    &ctx,
+                    format!("Failed to configure TLS: {}", err)
+                ))
+            }
+        };
+    }
+    let server = server_builder.bind();
 
-    enqueue_job!(downcast_state(&ctx), async move {
+    let state = try_state(&ctx)?;
+    enqueue_job!(state, async move {
         let server = server.await;
 
         native_job!("op_internal_start_server", move |ctx| {
-            let state = downcast_state(&ctx);
+            let state = try_state(ctx)?;
 
             match server {
                 Ok((http_server, reader)) => {
-                    let reader_object = state
-                        .classes()
-                        .get::<NetworkBufferChannelReaderResource>()
-                        .expect("NetworkBufferChannelReaderResource not found")
-                        .object(&ctx, Some(reader));
+                    let reader_class =
+                        match state.classes().get::<NetworkBufferChannelReaderResource>()
+                        {
+                            Some(class) => class,
+                            None => {
+                                return Err(js_error_typ!(
+                                    &ctx,
+                                    "NetworkBufferChannelReaderResource class not found"
+                                ))
+                            }
+                        };
+                    let reader_object = reader_class.object(ctx, Some(reader));
 
                     let shutdown_signal =
                         handle_server_shutdown(http_server, internal_signal);
                     state.job_queue().borrow().spawn(Box::pin(shutdown_signal));
 
-                    let address = JSValue::string(&ctx, format!("{}", options.address()));
-                    let object = JSObject::new(&ctx);
+                    let address = JSValue::string(ctx, format!("{}", address));
+                    let object = JSObject::new(ctx);
                     object.set_property("address", &address, Default::default())?;
                     object.set_property("reader", &reader_object, Default::default())?;
                     callback.call(None, &[js_undefined!(&ctx), object.into()])?;
@@ -309,15 +391,19 @@ fn op_internal_start_server(
                 }
             };
 
-            callback.unprotect();
             Ok(())
         })
     });
 
-    Ok(js_undefined!(&ctx))
+    Ok(())
 }
 
-pub fn server_exports(ctx: &JSContext, exports: &JSObject) {
+/// Installs HTTP-server native operations into a module export object.
+///
+/// # Errors
+///
+/// Returns a JavaScriptCore error if any export property cannot be installed.
+pub fn server_exports(ctx: &JSContext, exports: &JSObject) -> JSResult<()> {
     let op_internal_start_server_fn = JSFunction::callback(
         ctx,
         Some("op_internal_start_server"),
@@ -330,52 +416,47 @@ pub fn server_exports(ctx: &JSContext, exports: &JSObject) {
         Some(op_send_event_response),
     );
 
-    exports
-        .set_property(
-            "op_internal_start_server",
-            &op_internal_start_server_fn,
-            Default::default(),
-        )
-        .expect("Unable to set server property");
+    exports.set_property(
+        "op_internal_start_server",
+        &op_internal_start_server_fn,
+        Default::default(),
+    )?;
 
-    exports
-        .set_property(
-            "op_send_event_response",
-            &op_send_event_response_fn,
-            Default::default(),
-        )
-        .expect("Unable to set server property");
+    exports.set_property(
+        "op_send_event_response",
+        &op_send_event_response_fn,
+        Default::default(),
+    )?;
 
     let op_read_request_event_fn = JSFunction::callback(
         ctx,
         Some("op_read_request_event"),
         Some(op_read_request_event),
     );
-    exports
-        .set_property(
-            "op_read_request_event",
-            &op_read_request_event_fn,
-            Default::default(),
-        )
-        .expect("Unable to set server property");
+    exports.set_property(
+        "op_read_request_event",
+        &op_read_request_event_fn,
+        Default::default(),
+    )?;
     let op_read_async_request_event_fn = JSFunction::callback(
         ctx,
         Some("op_read_async_request_event"),
         Some(op_read_async_request_event),
     );
-    exports
-        .set_property(
-            "op_read_async_request_event",
-            &op_read_async_request_event_fn,
-            Default::default(),
-        )
-        .expect("Unable to set server property");
+    exports.set_property(
+        "op_read_async_request_event",
+        &op_read_async_request_event_fn,
+        Default::default(),
+    )?;
+
+    Ok(())
 }
 
-/// | ---------------------- Event Request ---------------------- |
+/// One-shot JavaScript-visible sender for an HTTP request event response.
 ///
-/// This class is used to create a JS object that wraps a decoded stream.
-/// The object is used to read the decoded stream in chunks.
+/// The private data is an `HttpResponseChannel`. `op_send_event_response`
+/// consumes it through `OneShotPrivateData`, so a successful send intentionally
+/// leaves the JS object spent. A second send must become a JS resource error.
 pub struct RequestEventResource {}
 
 impl RequestEventResource {
@@ -394,47 +475,43 @@ impl RequestEventResource {
 
     #[constructor]
     fn constructor(
-        ctx: JSContext,
-        constructor: JSObject,
-        _args: &[JSValue],
-    ) -> JSResult<JSValue> {
-        let state = downcast_state(&ctx);
+        ctx: CallbackContext,
+        constructor: ConstructorObject,
+    ) -> JSResult<JSObject> {
+        let state = try_state(&ctx)?;
         let class = match state.classes().get::<RequestEventResource>() {
             Some(class) => class,
-            None => Err(JSError::new_typ(&ctx, "RequestEvent class not found")?)?,
+            None => return Err(JSError::new_typ(&ctx, "RequestEvent class not found")?),
         };
 
         let object = class.object::<HttpResponseChannel>(&ctx, None);
-        object.set_prototype(&constructor);
-        Ok(object.into())
+        object.set_prototype(constructor.as_object());
+        Ok(object)
     }
 }
 
 #[callback]
 fn op_send_event_response(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
+    ctx: CallbackContext,
     sender: JSObject,
     response: JSObject,
-) -> JSResult<JSValue> {
+) -> JSResult<()> {
     let fetch_response = HttpResponse::from_object(&ctx, &response)?;
-    let http_response = match fetch_response.try_into() {
+    let http_response: hyper::Response<_> = match fetch_response.try_into() {
         Ok(response) => response,
-        Err(err) => return Err(JSError::new_typ(&ctx, format!("{}", err))?)?,
+        Err(err) => return Err(JSError::new_typ(&ctx, err.to_string())?),
     };
 
-    // SAFETY: take ownership — Sender::send() consumes self.
-    let http_sender = match unsafe { sender.take_private_data::<HttpResponseChannel>() } {
-        Some(sender) => sender,
-        None => {
+    let http_sender = match OneShotPrivateData::<HttpResponseChannel>::take(sender) {
+        Ok(sender) => sender.into_inner(),
+        Err(error) => {
             return Err(js_error_typ!(
                 &ctx,
-                "[Op:SendResponse] Invalid resource object"
+                format!("[Op:SendResponse] Invalid resource object: {error}")
             ))
         }
     };
 
     let _ = http_sender.send(http_response);
-    Ok(JSValue::undefined(&ctx))
+    Ok(())
 }

@@ -1,9 +1,9 @@
 use futures::channel::oneshot;
-use kedo_core::{downcast_state, ClassTable, ProtoTable};
+use kedo_core::{try_state, ClassTable, ProtoTable};
 use kedo_utils::downcast_ref_mut;
 use rust_jsc::{
-    callback, class::ClassError, constructor, JSClass, JSClassAttribute, JSContext,
-    JSError, JSFunction, JSObject, JSResult, JSValue,
+    callback, class::ClassError, constructor, CallbackContext, ConstructorObject,
+    JSClass, JSClassAttribute, JSContext, JSError, JSFunction, JSObject, JSResult,
 };
 use std::{
     future::Future,
@@ -12,11 +12,16 @@ use std::{
 };
 
 #[derive(Debug)]
+/// One-shot cancellation signal used by fetch and HTTP server operations.
+///
+/// The receiver is consumed by `wait`, so each signal can be awaited exactly
+/// once.
 pub struct OneshotSignal {
     receiver: Option<oneshot::Receiver<()>>,
 }
 
 impl OneshotSignal {
+    /// Creates a signal and its sender half.
     pub fn new() -> (Self, oneshot::Sender<()>) {
         let (sender, receiver) = oneshot::channel();
         (
@@ -27,6 +32,7 @@ impl OneshotSignal {
         )
     }
 
+    /// Polls the signal without consuming the receiver.
     pub fn poll_signal(&mut self, cx: &mut Context) -> Poll<Result<(), ()>> {
         if let Some(receiver) = self.receiver.as_mut() {
             match Pin::new(receiver).poll(cx) {
@@ -39,12 +45,23 @@ impl OneshotSignal {
         }
     }
 
+    /// Waits for the signal and consumes the receiver.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(())` when the receiver was already consumed or the sender
+    /// was dropped without signalling.
     pub async fn wait(&mut self) -> Result<(), ()> {
         self.receiver.take().ok_or(())?.await.map_err(|_| ())
     }
 }
 
 #[derive(Debug)]
+/// JavaScript-visible internal signal resource.
+///
+/// The private data owns both halves initially. `get_signal` transfers the
+/// receiver to a native async operation, while `op_send_signal` consumes the
+/// sender so JavaScript can signal cancellation once.
 pub struct InternalSignal {
     sender: Option<oneshot::Sender<()>>,
     signal: Option<OneshotSignal>,
@@ -54,10 +71,17 @@ impl InternalSignal {
     pub const CLASS_NAME: &'static str = "InternalSignal";
     pub const PROTO_NAME: &'static str = "InternalSignalPrototype";
 
+    /// Takes the receiver side of this signal.
     pub fn get_signal(&mut self) -> Option<OneshotSignal> {
         self.signal.take()
     }
 
+    /// Registers the native signal class.
+    ///
+    /// # Errors
+    ///
+    /// Returns a class creation error if the JavaScriptCore class cannot be
+    /// built.
     pub fn init_class(manaager: &mut ClassTable) -> Result<(), ClassError> {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
@@ -69,26 +93,44 @@ impl InternalSignal {
         Ok(())
     }
 
+    /// Registers the signal prototype object in the runtime prototype table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a class error when the signal class is unavailable.
     pub fn init_proto(
         proto_manager: &mut ProtoTable,
         manager: &mut ClassTable,
         ctx: &JSContext,
     ) -> Result<(), ClassError> {
-        let class = manager.get::<InternalSignal>().unwrap();
+        let class = manager
+            .get::<InternalSignal>()
+            .ok_or(ClassError::CreateFailed)?;
         let template_object = class.object::<InternalSignal>(ctx, None);
         proto_manager.insert(InternalSignal::PROTO_NAME.to_string(), template_object);
         Ok(())
     }
 
+    /// Installs the signal constructor template on `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JavaScript error when runtime state or the prototype template
+    /// is unavailable.
     pub fn template_object(ctx: &JSContext, scope: &JSObject) -> JSResult<()> {
-        let state = downcast_state(ctx);
-        let template_object = state
-            .protos()
-            .get(InternalSignal::PROTO_NAME)
-            .expect("Expected InternalSignalPrototype to be defined");
+        let state = try_state(ctx)?;
+        let template_object = match state.protos().get(InternalSignal::PROTO_NAME) {
+            Some(template_object) => template_object,
+            None => {
+                return Err(JSError::new_typ(
+                    ctx,
+                    "InternalSignalPrototype is not defined",
+                )?)
+            }
+        };
         scope.set_property(
             InternalSignal::CLASS_NAME,
-            &template_object,
+            template_object,
             Default::default(),
         )?;
         Ok(())
@@ -96,12 +138,16 @@ impl InternalSignal {
 
     #[constructor]
     fn constructor(
-        ctx: JSContext,
-        constructor: JSObject,
-        _: &[JSValue],
-    ) -> JSResult<JSValue> {
-        let state = downcast_state(&ctx);
-        let class = state.classes().get::<InternalSignal>().unwrap();
+        ctx: CallbackContext,
+        constructor: ConstructorObject,
+    ) -> JSResult<JSObject> {
+        let state = try_state(&ctx)?;
+        let class = match state.classes().get::<InternalSignal>() {
+            Some(class) => class,
+            None => {
+                return Err(JSError::new_typ(&ctx, "InternalSignal class not found")?)
+            }
+        };
         let (oneshot_signal, sender) = OneshotSignal::new();
         let internal_signal = InternalSignal {
             sender: Some(sender),
@@ -109,46 +155,34 @@ impl InternalSignal {
         };
         let object = class.object::<InternalSignal>(&ctx, Some(internal_signal));
 
-        object.set_prototype(&constructor);
-        Ok(object.into())
+        object.set_prototype(constructor.as_object());
+        Ok(object)
     }
 }
 
 #[callback]
-fn op_send_signal(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
-    args: &[JSValue],
-) -> JSResult<JSValue> {
-    let resource_args = match args.get(0) {
-        Some(value) => value.as_object()?,
-        None => return Err(JSError::new_typ(&ctx, "Missing arguments")?),
+fn op_send_signal(ctx: CallbackContext, resource_args: JSObject) -> JSResult<()> {
+    let Some(mut resource) = downcast_ref_mut::<InternalSignal>(&resource_args) else {
+        return Err(JSError::new_typ(&ctx, "Invalid signal resource")?);
     };
 
-    if let Some(resource) = unsafe { downcast_ref_mut::<InternalSignal>(&resource_args) }
-    {
-        match resource.sender.take() {
-            Some(sender) => {
-                let _ = sender.send(());
-            }
-            _ => return Err(JSError::new_typ(&ctx, "Missing sender")?),
-        };
-    }
+    let Some(sender) = resource.sender.take() else {
+        return Err(JSError::new_typ(&ctx, "Missing sender")?);
+    };
 
-    Ok(JSValue::undefined(&ctx))
+    let _ = sender.send(());
+    Ok(())
 }
 
-pub fn signal_exports(ctx: &JSContext, exports: &JSObject) {
+pub fn signal_exports(ctx: &JSContext, exports: &JSObject) -> JSResult<()> {
     let op_send_signal_fn =
         JSFunction::callback(ctx, Some("op_send_signal"), Some(op_send_signal));
 
-    InternalSignal::template_object(ctx, exports)
-        .expect("Failed to set InternalSignal prototype");
+    InternalSignal::template_object(ctx, exports)?;
 
-    exports
-        .set_property("op_send_signal", &op_send_signal_fn, Default::default())
-        .expect("Failed to set op_send_signal");
+    exports.set_property("op_send_signal", &op_send_signal_fn, Default::default())?;
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -174,12 +208,12 @@ mod tests {
         };
 
         let mut future = Box::pin(future);
-        assert_eq!(notified.load(Ordering::SeqCst), false);
+        assert!(!notified.load(Ordering::SeqCst));
         assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
 
         notifier.send(()).unwrap();
-        assert_eq!(notified.load(Ordering::SeqCst), false);
+        assert!(!notified.load(Ordering::SeqCst));
         assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(()));
-        assert_eq!(notified.load(Ordering::SeqCst), true);
+        assert!(notified.load(Ordering::SeqCst));
     }
 }

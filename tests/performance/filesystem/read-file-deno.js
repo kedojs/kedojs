@@ -1,16 +1,13 @@
+const dataFile = "tests/filesystem/data.txt";
+const tempFile = (i) => `tests/filesystem/data-${i}.txt`;
+
 for (let i = 0; i < 4000; i++) {
-  const content = Deno.readTextFileSync(
-    "/Users/kcaicedo/Documents/Projects/kedojs/local/examples/fs/data.txt",
-  );
+  const output = tempFile(i);
+  const content = Deno.readTextFileSync(dataFile);
 
-  Deno.writeTextFileSync(
-    `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-${i}.txt`,
-    content,
-  );
+  Deno.writeTextFileSync(output, content);
 
-  Deno.removeSync(
-    `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-${i}.txt`,
-  );
+  Deno.removeSync(output);
 }
 
 console.log("Multiple ReadFileSync test passed.\n");

@@ -8,11 +8,18 @@ use std::{
 
 use tokio::time::{sleep_until, Duration, Instant, Sleep};
 
+/// Identifier returned by `TimerQueue::add_timer`.
+///
+/// Timer identifiers are scoped to a single queue instance and are not stable
+/// across queue lifetimes.
 pub type TimerId = usize;
 
+/// Timer recurrence mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimerType {
+    /// Fire once and remove the callback from the queue.
     Timeout,
+    /// Fire repeatedly until the timer is cleared.
     Interval,
 }
 
@@ -28,11 +35,21 @@ struct TimerData {
     non_blocking: bool,
 }
 
-// Create a mutable sleep struct
+// Create a mutable sleep struct.
 struct SleepWrapper {
-    sleep: RefCell<Option<Sleep>>,
+    sleep: RefCell<Option<Pin<Box<Sleep>>>>,
 }
 
+/// JavaScript-thread timer queue used by KedoJS timer ops.
+///
+/// The queue stores callbacks in `RefCell`/`Cell` state and is intentionally
+/// thread-local; it must not be moved to Tokio worker threads. Blocking timers
+/// increment the internal ref count and keep the runtime alive. Non-blocking
+/// timers remain scheduled but do not prevent runtime exit.
+///
+/// The queue returns callbacks to the caller instead of executing them, so the
+/// owning runtime can invoke JavaScript on the correct thread and at the right
+/// event-loop checkpoint.
 pub struct TimerQueue<T>
 where
     T: Clone,
@@ -45,15 +62,11 @@ where
     waker: RefCell<Option<Waker>>,
 }
 
-// implement Send for TimerQueue
-unsafe impl<T> Send for TimerQueue<T> where T: Clone {}
-
-unsafe impl<T> Sync for TimerQueue<T> where T: Clone {}
-
 impl<T> TimerQueue<T>
 where
     T: Clone,
 {
+    /// Create an empty JS-thread-local timer queue.
     pub fn new() -> Self {
         Self {
             timers: RefCell::new(BTreeMap::new()),
@@ -85,15 +98,12 @@ where
         }
 
         let mut timers = self.timers.borrow_mut();
-        timers
-            .entry(expiration)
-            .or_insert_with(Vec::new)
-            .push(TimerData {
-                id,
-                timer_type,
-                duration,
-                non_blocking: non_blocking_flag,
-            });
+        timers.entry(expiration).or_default().push(TimerData {
+            id,
+            timer_type,
+            duration,
+            non_blocking: non_blocking_flag,
+        });
         // not sure why rust extends the lifetime of the timers borrow
         drop(timers);
         self.callback_map.borrow_mut().insert(id, callback);
@@ -115,7 +125,7 @@ where
         };
 
         if should_update {
-            *sleep = Some(sleep_until(new_expiration));
+            *sleep = Some(Box::pin(sleep_until(new_expiration)));
             self.wake();
         } else {
             // wake if sleep deadline is already expired
@@ -127,38 +137,76 @@ where
         }
     }
 
+    /// Remove a timer and return its callback if the timer was still active.
+    ///
+    /// Clearing a blocking timer decrements the runtime-liveness ref count.
     pub fn clear_timer(&self, id: &TimerId) -> Option<T> {
-        // TODO: Removing the timeout from the callback map will prevent the callback from being called
-        // but the timer will still be in the timers map
-        // this will cause the event loop to keep polling the timer until it is removed
-        let callable = match self.callback_map.borrow_mut().remove(id) {
-            Some(callback) => {
-                // Todo: we need to unprotect the callback after calling it
-                // callback.callable.unprotect();
-                self.ref_count.set(self.ref_count.get() - 1);
-                Some(callback)
-            }
-            None => None,
-        };
+        let callable = self.callback_map.borrow_mut().remove(id)?;
+        let mut removed_blocks_exit = false;
+        let mut empty_keys = Vec::new();
 
-        // remove the timer from the timers map
         let mut timers = self.timers.borrow_mut();
-        for (_, timer_data) in timers.iter_mut() {
-            timer_data.retain(|timer| timer.id != *id);
+        for (expiration, timer_data) in timers.iter_mut() {
+            timer_data.retain(|timer| {
+                if timer.id == *id {
+                    removed_blocks_exit = !timer.non_blocking;
+                    false
+                } else {
+                    true
+                }
+            });
+
+            if timer_data.is_empty() {
+                empty_keys.push(*expiration);
+            }
         }
 
-        callable
+        for key in empty_keys {
+            timers.remove(&key);
+        }
+
+        if removed_blocks_exit {
+            self.ref_count.set(self.ref_count.get().saturating_sub(1));
+        }
+
+        Some(callable)
     }
 
+    /// Return whether any scheduled timer keeps the runtime alive.
+    pub fn has_blocking_timers(&self) -> bool {
+        self.ref_count.get() > 0
+    }
+
+    /// Return whether any timer deadline remains scheduled.
+    ///
+    /// Non-blocking timers are included here even though they do not keep the
+    /// runtime alive.
+    pub fn has_scheduled_timers(&self) -> bool {
+        !self.timers.borrow().is_empty()
+    }
+
+    /// Return whether this queue has no blocking timers keeping the runtime alive.
+    ///
+    /// This is a runtime-liveness predicate, not a scheduled-timer predicate. A
+    /// queue with only non-blocking timers is considered empty for runtime-exit
+    /// purposes even though `has_scheduled_timers()` may still be true.
     pub fn is_empty(&self) -> bool {
-        // check if the timers map is empty or the ref_count is 0
-        self.timers.borrow().is_empty() || self.ref_count.get() == 0
+        !self.has_blocking_timers()
     }
 
+    /// Return the number of deadline buckets currently scheduled.
+    ///
+    /// This is not the total number of timers when multiple timers share the
+    /// same expiration instant.
     pub fn len(&self) -> usize {
         self.timers.borrow().len()
     }
 
+    /// Poll for due timers and return callbacks ready for JS-thread execution.
+    ///
+    /// The method stores the latest task waker for future wakeups. It never
+    /// executes callbacks itself. One-shot callbacks are removed before being
+    /// returned; interval callbacks are cloned and requeued.
     pub fn poll_timers(&self, cx: &mut Context<'_>) -> Poll<Vec<T>> {
         // early return if there are no timers
         if self.timers.borrow().is_empty() {
@@ -179,7 +227,9 @@ where
             // 1. remove timer and callbacks from the map if timer type is Timeout
             // check if the timer type is Timeout before removing it dont call the remove method
             // get the timer data from the timers map
-            let data = timers.remove(&key).expect("timer not found");
+            let Some(data) = timers.remove(&key) else {
+                continue;
+            };
             let mut ref_counter = self.ref_count.get();
 
             for timer in data {
@@ -188,12 +238,10 @@ where
                     if let Some(callback) =
                         self.callback_map.borrow_mut().remove(&timer.id)
                     {
-                        // Todo: we need to unprotect the callback after calling it
-                        // callback.callable.unprotect();
                         tasks.push(callback);
                         // if timer is not non-blocking, decrement the ref_counter
                         if !timer.non_blocking {
-                            ref_counter = ref_counter - 1;
+                            ref_counter = ref_counter.saturating_sub(1);
                         }
                     }
                 } else {
@@ -203,11 +251,10 @@ where
                     let timer_id = timer.id;
                     if let Some(callback) = self.callback_map.borrow_mut().get(&timer_id)
                     {
-                        timers
-                            .entry(expiration)
-                            .or_insert_with(Vec::new)
-                            .push(timer);
+                        timers.entry(expiration).or_default().push(timer);
                         tasks.push(callback.clone());
+                    } else if !timer.non_blocking {
+                        ref_counter = ref_counter.saturating_sub(1);
                     }
                 };
             }
@@ -218,19 +265,27 @@ where
         if !timers.is_empty() {
             *self.waker.borrow_mut() = Some(cx.waker().clone());
 
-            let next_expiration = timers.keys().next().unwrap();
+            let next_expiration = match timers.keys().next().copied() {
+                Some(expiration) => expiration,
+                None => {
+                    *self.sleep.sleep.borrow_mut() = None;
+                    return Poll::Ready(tasks);
+                }
+            };
+            drop(timers);
 
             // new sleep from the next expiration
-            *self.sleep.sleep.borrow_mut() = Some(sleep_until(*next_expiration));
-
-            let pin = unsafe {
-                Pin::new_unchecked(&mut *self.sleep.sleep.borrow_mut().as_mut().unwrap())
-                    .poll(cx)
-                    .is_ready()
+            let ready = {
+                let mut sleep = self.sleep.sleep.borrow_mut();
+                *sleep = Some(Box::pin(sleep_until(next_expiration)));
+                match sleep.as_mut() {
+                    Some(sleep) => sleep.as_mut().poll(cx).is_ready(),
+                    None => false,
+                }
             };
 
-            if pin {
-                self.waker.borrow().as_ref().unwrap().wake_by_ref();
+            if ready {
+                self.wake();
             }
 
             if tasks.is_empty() {
@@ -240,6 +295,7 @@ where
             return Poll::Ready(tasks);
         }
 
+        *self.sleep.sleep.borrow_mut() = None;
         Poll::Ready(tasks)
     }
 }
@@ -250,5 +306,79 @@ where
 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TimerQueue, TimerType};
+    use futures::task::noop_waker_ref;
+    use std::task::{Context, Poll};
+    use tokio::time::{advance, Duration};
+
+    #[tokio::test(start_paused = true)]
+    async fn clear_timer_removes_blocking_timer() {
+        let queue = TimerQueue::new();
+        let id =
+            queue.add_timer(Duration::from_secs(60), TimerType::Timeout, 7_u32, None);
+
+        assert!(queue.has_blocking_timers());
+        assert!(queue.has_scheduled_timers());
+        assert!(!queue.is_empty());
+        assert_eq!(queue.clear_timer(&id), Some(7));
+        assert!(!queue.has_blocking_timers());
+        assert!(!queue.has_scheduled_timers());
+        assert!(queue.is_empty());
+        assert_eq!(queue.clear_timer(&id), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nonblocking_timer_does_not_keep_queue_alive() {
+        let queue = TimerQueue::new();
+        let id = queue.add_timer(
+            Duration::from_secs(60),
+            TimerType::Timeout,
+            11_u32,
+            Some(true),
+        );
+
+        assert!(!queue.has_blocking_timers());
+        assert!(queue.has_scheduled_timers());
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.clear_timer(&id), Some(11));
+        assert!(!queue.has_scheduled_timers());
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_timers_returns_due_timeout() {
+        let queue = TimerQueue::new();
+        queue.add_timer(Duration::from_millis(10), TimerType::Timeout, 13_u32, None);
+        advance(Duration::from_millis(10)).await;
+
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let result = queue.poll_timers(&mut cx);
+
+        assert_eq!(result, Poll::Ready(vec![13]));
+        assert!(!queue.has_blocking_timers());
+        assert!(!queue.has_scheduled_timers());
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interval_timer_requeues_after_firing() {
+        let queue = TimerQueue::new();
+        queue.add_timer(Duration::from_millis(10), TimerType::Interval, 17_u32, None);
+        advance(Duration::from_millis(10)).await;
+
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let result = queue.poll_timers(&mut cx);
+
+        assert_eq!(result, Poll::Ready(vec![17]));
+        assert!(queue.has_blocking_timers());
+        assert!(queue.has_scheduled_timers());
+        assert!(!queue.is_empty());
+        assert_eq!(queue.len(), 1);
     }
 }

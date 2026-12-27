@@ -154,6 +154,7 @@ async function performFetch(
         header_list: request.header_list,
         signal: internalSignal,
         redirect: REDIRECT_MAP[request.redirect],
+        keep_alive: request.keepalive,
     };
     if (request.body && isExtractedBody(request.body)) {
         if (request.body.source !== null) {

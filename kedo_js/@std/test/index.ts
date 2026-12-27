@@ -90,6 +90,25 @@ interface TestSummary {
     results: TestResultReport[];
 }
 
+interface RuntimeTestOptions {
+    filter?: string | null;
+    timeout?: number;
+}
+
+function runtimeTestOptions(): RuntimeTestOptions {
+    const options = (globalThis as any).__kedoTestOptions;
+    if (!options || typeof options !== "object") {
+        return {};
+    }
+
+    return {
+        filter: typeof options.filter === "string" ? options.filter : null,
+        timeout: Number.isFinite(options.timeout) && options.timeout > 0
+            ? options.timeout
+            : undefined,
+    };
+}
+
 // ─── Test Runner Engine ───
 
 class TestRunner {
@@ -98,8 +117,11 @@ class TestRunner {
     private hasOnly: boolean = false;
     private results: TestResultReport[] = [];
     private startTime: number = 0;
+    private filter: string | null;
+    private defaultTimeout: number;
 
     constructor() {
+        const options = runtimeTestOptions();
         this.rootSuite = {
             name: "root",
             tests: [],
@@ -110,6 +132,8 @@ class TestRunner {
             afterEachHooks: [],
         };
         this.currentSuite = this.rootSuite;
+        this.filter = options.filter ?? null;
+        this.defaultTimeout = options.timeout ?? 5000;
     }
 
     // ─── Registration API (synchronous, called at import time) ───
@@ -154,7 +178,7 @@ class TestRunner {
         this.currentSuite.tests.push({
             name,
             fn,
-            timeout: options.timeout || 5000,
+            timeout: options.timeout ?? this.defaultTimeout,
             skip: options.skip || false,
             only: options.only || false,
             todo: options.todo || false,
@@ -254,6 +278,10 @@ class TestRunner {
         }
 
         if (testCtx.skip || (this.hasOnly && !testCtx.only)) {
+            return { name: fullName, status: TestStatus.Skipped, duration: 0 };
+        }
+
+        if (this.filter && !fullName.includes(this.filter)) {
             return { name: fullName, status: TestStatus.Skipped, duration: 0 };
         }
 
@@ -477,4 +505,3 @@ export {
     afterAll, afterEach, beforeAll, beforeEach, describe, it, kedoMockObj as mock,
     runTests, test, todo
 };
-

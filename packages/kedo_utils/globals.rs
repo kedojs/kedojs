@@ -11,7 +11,7 @@ macro_rules! define_globals {
         impl kedo_utils::JSGlobalObject for $struct_name {
             fn init_globals(ctx: &rust_jsc::JSContext) -> rust_jsc::JSResult<()> {
                 let global = ctx.global_object();
-                let obj = JSObject::new(ctx);
+                let obj = rust_jsc::JSObject::new(ctx);
 
                 static DESCRIPTOR: std::sync::OnceLock<rust_jsc::PropertyDescriptor> = std::sync::OnceLock::new();
                 let descriptor = DESCRIPTOR.get_or_init(|| {

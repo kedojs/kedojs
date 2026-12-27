@@ -27,6 +27,29 @@ describe("Headers", () => {
             expect(headers.get("Content-Type")).toBe("text/plain");
         });
 
+        test("set adds missing header", () => {
+            const headers = new Headers();
+            headers.set("X-New-Header", "value");
+            expect(headers.get("x-new-header")).toBe("value");
+        });
+
+        test("allows empty header values", () => {
+            const headers = new Headers();
+            headers.set("X-Empty", "");
+            expect(headers.get("x-empty")).toBe("");
+        });
+
+        test("constructor combines names case-insensitively", () => {
+            const headers = new Headers([
+                ["Content-Type", "text/plain"],
+                ["content-type", "charset=utf-8"],
+            ]);
+            expect(headers.get("content-type")).toBe(
+                "text/plain, charset=utf-8",
+            );
+            expect([...headers].length).toBe(1);
+        });
+
         test("delete removes header", () => {
             const headers = new Headers();
             headers.append("X-Custom-Header", "CustomValue");
@@ -92,6 +115,14 @@ describe("Headers", () => {
             headers.set("Set-Cookie", "sessionId=xyz789");
             const cookies = headers.getSetCookie();
             expect(cookies.length).toBe(1);
+        });
+
+        test("constructor preserves separate Set-Cookie values", () => {
+            const headers = new Headers([
+                ["Set-Cookie", "a=1"],
+                ["set-cookie", "b=2"],
+            ]);
+            expect(headers.getSetCookie().length).toBe(2);
         });
     });
 

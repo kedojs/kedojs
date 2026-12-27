@@ -1,6 +1,11 @@
-use std::{collections::HashMap, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use anyhow::Error;
+use anyhow::{anyhow, bail, Error};
 use swc_bundler::{
     Bundle, Bundler, Config, Hook, Load, ModuleData, ModuleRecord, Resolve,
 };
@@ -36,16 +41,10 @@ impl Hook for KedoHook {
     ) -> Result<Vec<KeyValueProp>, Error> {
         let file_url = module_record.file_name.to_string();
 
-        let dir = file_url
-            .rsplitn(2, '/')
-            .last()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let file = file_url
-            .rsplitn(2, '/')
-            .next()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
+        let (dir, file) = match file_url.rsplit_once('/') {
+            Some((dir, file)) => (dir.to_string(), file.to_string()),
+            None => (file_url.clone(), file_url.clone()),
+        };
 
         Ok(vec![
             KeyValueProp {
@@ -84,7 +83,7 @@ impl Load for PathLoader {
     fn load(&self, file: &FileName) -> Result<ModuleData, Error> {
         let file = match file {
             FileName::Real(v) => v,
-            _ => unreachable!(),
+            other => bail!("bundler can only load real files, got {other:?}"),
         };
 
         let fm = self.cm.load_file(file)?;
@@ -102,7 +101,7 @@ impl Load for PathLoader {
             None,
             &mut vec![],
         )
-        .expect("This should not happen");
+        .map_err(|err| anyhow!("failed to parse module {}: {err:?}", file.display()))?;
 
         Ok(ModuleData {
             fm,
@@ -120,26 +119,21 @@ impl Resolve for PathResolver {
         base: &FileName,
         module_specifier: &str,
     ) -> Result<Resolution, Error> {
-        assert!(
-            module_specifier.starts_with('.'),
-            "{}",
-            format!(
-                "Module specifier should start with '.': {}",
-                module_specifier.to_string()
-            )
-        );
+        if !module_specifier.starts_with('.') {
+            bail!("module specifier should start with '.': {module_specifier}");
+        }
 
         let base = match base {
             FileName::Real(v) => v,
-            _ => unreachable!(),
+            other => bail!("bundler can only resolve from real files, got {other:?}"),
         };
+        let base_dir = base
+            .parent()
+            .ok_or_else(|| anyhow!("module base has no parent: {}", base.display()))?;
 
         Ok(Resolution {
             filename: FileName::Real(
-                base.parent()
-                    .unwrap()
-                    .join(module_specifier)
-                    .with_extension("ts"),
+                base_dir.join(module_specifier).with_extension("ts"),
             ),
             slug: None,
         })
@@ -197,62 +191,63 @@ pub fn bundle(args: BundleArgs) -> Result<BundleResult, Error> {
     // let c = swc::Compiler::new(cm.clone());
 
     if args.minify {
-        modules = modules
-            .into_iter()
-            .map(|mut b| {
-                GLOBALS.set(&globals, || {
-                    let unresolved_mark = Mark::new();
-                    let top_level_mark = Mark::new();
-                    // Conduct identifier scope analysis
-                    b.module = b.module.fold_with(&mut resolver(
-                        unresolved_mark,
-                        top_level_mark,
-                        true,
-                    ));
+        let mut minified_modules = Vec::with_capacity(modules.len());
+        for mut bundled in modules {
+            bundled = GLOBALS.set(&globals, || -> Result<Bundle, Error> {
+                let unresolved_mark = Mark::new();
+                let top_level_mark = Mark::new();
+                // Conduct identifier scope analysis.
+                bundled.module = bundled.module.fold_with(&mut resolver(
+                    unresolved_mark,
+                    top_level_mark,
+                    true,
+                ));
 
-                    b.module = b.module.fold_with(&mut hygiene());
-                    // Remove typescript types
-                    let program: Program = b.module.into();
-                    b.module = program
-                        .fold_with(&mut strip(top_level_mark))
-                        .expect_module();
-                    // b.module.visit_mut_with(&mut strip(top_level_mark));
-                    // b.module = swc_ecma_minifier::optimize(
-                    //     b.module.into(),
-                    //     cm.clone(),
-                    //     None,
-                    //     None,
-                    //     &MinifyOptions {
-                    //         compress: Some(CompressOptions {
-                    //             top_level: Some(TopLevelOptions { functions: true }),
-                    //             keep_classnames: true,
-                    //             keep_fargs: true,
-                    //             ..Default::default()
-                    //         }),
-                    //         mangle: None,
-                    //         // Some(MangleOptions {
-                    //         //     keep_class_names: true,
-                    //         //     safari10: true,
-                    //         //     top_level: Some(true),
-                    //         //     keep_private_props: true,
-                    //         //     ..Default::default()
-                    //         // }),
-                    //         ..Default::default()
-                    //     },
-                    //     &ExtraOptions {
-                    //         unresolved_mark,
-                    //         top_level_mark,
-                    //     },
-                    // )
-                    // .expect_module();
-                    b.module.visit_mut_with(&mut fixer(None));
-                    b
-                })
-            })
-            .collect();
+                bundled.module = bundled.module.fold_with(&mut hygiene());
+                // Remove TypeScript types.
+                let program: Program = bundled.module.into();
+                bundled.module = match program.fold_with(&mut strip(top_level_mark)) {
+                    Program::Module(module) => module,
+                    Program::Script(_) => bail!("TypeScript strip returned a script"),
+                };
+                // bundled.module.visit_mut_with(&mut strip(top_level_mark));
+                // bundled.module = swc_ecma_minifier::optimize(
+                //     bundled.module.into(),
+                //     cm.clone(),
+                //     None,
+                //     None,
+                //     &MinifyOptions {
+                //         compress: Some(CompressOptions {
+                //             top_level: Some(TopLevelOptions { functions: true }),
+                //             keep_classnames: true,
+                //             keep_fargs: true,
+                //             ..Default::default()
+                //         }),
+                //         mangle: None,
+                //         // Some(MangleOptions {
+                //         //     keep_class_names: true,
+                //         //     safari10: true,
+                //         //     top_level: Some(true),
+                //         //     keep_private_props: true,
+                //         //     ..Default::default()
+                //         // }),
+                //         ..Default::default()
+                //     },
+                //     &ExtraOptions {
+                //         unresolved_mark,
+                //         top_level_mark,
+                //     },
+                // )
+                // .expect_module();
+                bundled.module.visit_mut_with(&mut fixer(None));
+                Ok(bundled)
+            })?;
+            minified_modules.push(bundled);
+        }
+        modules = minified_modules;
     }
 
-    write_output(&args.outputs, cm, modules, args.minify);
+    write_output(&args.outputs, cm, modules, args.minify)?;
 
     Ok(BundleResult {
         duration: start.elapsed(),
@@ -260,13 +255,20 @@ pub fn bundle(args: BundleArgs) -> Result<BundleResult, Error> {
 }
 
 fn write_output(
-    outputs: &Vec<PathBuf>,
+    outputs: &[PathBuf],
     cm: Lrc<SourceMap>,
     modules: Vec<Bundle>,
     minify: bool,
-) {
-    let mut index = 0;
-    for bundled in modules {
+) -> Result<(), Error> {
+    if outputs.len() != modules.len() {
+        bail!(
+            "bundler produced {} output module(s), but {} output path(s) were configured",
+            modules.len(),
+            outputs.len()
+        );
+    }
+
+    for (bundled, output_path) in modules.into_iter().zip(outputs.iter()) {
         let code = {
             let mut buf = vec![];
 
@@ -283,35 +285,37 @@ fn write_output(
                     },
                 };
 
-                emitter.emit_module(&bundled.module).unwrap();
+                emitter
+                    .emit_module(&bundled.module)
+                    .map_err(|err| anyhow!("failed to emit bundled module: {err:?}"))?;
             }
 
             String::from_utf8_lossy(&buf).to_string()
         };
 
-        let output_path = &outputs[index];
         println!(
             "Created {} ({}kb)",
             output_path.display(),
             code.len() / 1024
         );
 
-        validate_file_dir(output_path).unwrap();
-        fs::write(output_path, &code).unwrap();
-        index += 1;
-    }
-}
-
-// if the dir path of a given file does not exist, it must be created
-pub fn validate_file_dir(path: &PathBuf) -> Result<(), String> {
-    let dir = path.parent().unwrap();
-    if !dir.exists() {
-        fs::create_dir_all(dir).unwrap();
+        validate_file_dir(output_path)?;
+        fs::write(output_path, &code)?;
     }
     Ok(())
 }
 
-pub fn compile_typescript(fm: &SourceFile, cm: Lrc<SourceMap>) {
+// if the dir path of a given file does not exist, it must be created
+pub fn validate_file_dir(path: &Path) -> Result<(), Error> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        if !dir.exists() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn compile_typescript(fm: &SourceFile, cm: Lrc<SourceMap>) -> Result<(), Error> {
     let handler =
         Handler::with_tty_emitter(ColorConfig::Auto, true, false, Some(cm.clone()));
     let comments = SingleThreadedComments::default();
@@ -323,7 +327,7 @@ pub fn compile_typescript(fm: &SourceFile, cm: Lrc<SourceMap>) {
             ..Default::default()
         }),
         Default::default(),
-        StringInput::from(&*fm),
+        StringInput::from(fm),
         Some(&comments),
     );
 
@@ -333,10 +337,13 @@ pub fn compile_typescript(fm: &SourceFile, cm: Lrc<SourceMap>) {
         e.into_diagnostic(&handler).emit();
     }
 
-    let module = parser
-        .parse_program()
-        .map_err(|e| e.into_diagnostic(&handler).emit())
-        .expect("failed to parse module.");
+    let module = match parser.parse_program() {
+        Ok(module) => module,
+        Err(error) => {
+            error.into_diagnostic(&handler).emit();
+            bail!("failed to parse module");
+        }
+    };
 
     let globals = Globals::default();
     GLOBALS.set(&globals, || {
@@ -361,5 +368,6 @@ pub fn compile_typescript(fm: &SourceFile, cm: Lrc<SourceMap>) {
         let program = module.fold_with(&mut fixer(Some(&comments)));
 
         println!("{}", to_code_default(cm, Some(&comments), &program));
+        Ok(())
     })
 }

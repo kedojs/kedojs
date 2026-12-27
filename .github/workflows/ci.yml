@@ -1,0 +1,303 @@
+name: KedoJS CI
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_JSC_BUILD_MODE: download
+  RUST_JSC_LIB_DIR: ${{ github.workspace }}/rust-jsc/WebKit/WebKitBuild/RustJSC/JSCOnly/Release-Static/lib
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout KedoJS
+        uses: actions/checkout@v4
+        with:
+          path: kedojs
+
+      - name: Checkout rust-jsc
+        uses: actions/checkout@v4
+        with:
+          repository: kevincaicedo/rust-jsc
+          path: rust-jsc
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check formatting
+        working-directory: kedojs
+        run: cargo fmt --all -- --check
+
+  build-and-check:
+    name: Build And Check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout KedoJS
+        uses: actions/checkout@v4
+        with:
+          path: kedojs
+
+      - name: Checkout rust-jsc
+        uses: actions/checkout@v4
+        with:
+          repository: kevincaicedo/rust-jsc
+          path: rust-jsc
+
+      - name: Install static JavaScriptCore build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            build-essential \
+            cmake \
+            file \
+            flex \
+            libatomic1 \
+            libicu-dev \
+            ninja-build \
+            perl \
+            python3 \
+            ruby
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Build static rust-jsc JavaScriptCore
+        working-directory: kedojs
+        run: make build-rust-jsc-static
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kedojs -> target
+
+      - name: Build standard library bundle
+        working-directory: kedojs
+        run: make bundle-std
+
+      - name: Check workspace
+        working-directory: kedojs
+        run: cargo check --workspace --all-targets
+
+      - name: Lint workspace
+        working-directory: kedojs
+        run: cargo clippy --workspace --all-targets --no-deps
+
+  type-declarations:
+    name: Type Declarations
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout KedoJS
+        uses: actions/checkout@v4
+        with:
+          path: kedojs
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install TypeScript
+        run: npm install -g typescript
+
+      - name: Check public declaration fixture
+        working-directory: kedojs
+        run: make check-types
+
+  focused-tests:
+    name: Focused Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout KedoJS
+        uses: actions/checkout@v4
+        with:
+          path: kedojs
+
+      - name: Checkout rust-jsc
+        uses: actions/checkout@v4
+        with:
+          repository: kevincaicedo/rust-jsc
+          path: rust-jsc
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check WPT smoke manifest and generated fixtures
+        working-directory: kedojs
+        run: make wpt-preflight
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kedojs -> target
+
+      - name: Timer queue tests
+        working-directory: kedojs
+        run: cargo test -p kedo_std timer_queue --lib
+
+      - name: Buffer channel tests
+        working-directory: kedojs
+        run: cargo test -p kedo_std --lib buffer_channel
+
+      - name: Request body tests
+        working-directory: kedojs
+        run: |
+          cargo test -p kedo_std --lib http::request::tests::test_request_builder
+          cargo test -p kedo_std --lib http::request::tests::test_request_builder_with_body
+          cargo test -p kedo_std --lib http::request::tests::test_request_builder_with_stream
+          cargo test -p kedo_std --lib http::request::tests::test_request_try_clone
+
+  wpt-smoke:
+    name: WPT Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout KedoJS
+        uses: actions/checkout@v4
+        with:
+          path: kedojs
+
+      - name: Checkout rust-jsc
+        uses: actions/checkout@v4
+        with:
+          repository: kevincaicedo/rust-jsc
+          path: rust-jsc
+
+      - name: Checkout WPT smoke sources
+        uses: actions/checkout@v4
+        with:
+          repository: web-platform-tests/wpt
+          path: references/wpt
+          sparse-checkout: |
+            streams/readable-streams/constructor.any.js
+            fetch/api/headers/headers-structure.any.js
+          sparse-checkout-cone-mode: false
+
+      - name: Install static JavaScriptCore build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            build-essential \
+            cmake \
+            file \
+            flex \
+            libatomic1 \
+            libicu-dev \
+            ninja-build \
+            perl \
+            python3 \
+            ruby
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build static rust-jsc JavaScriptCore
+        working-directory: kedojs
+        run: make build-rust-jsc-static
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kedojs -> target
+
+      - name: Build standard library bundle
+        working-directory: kedojs
+        run: make bundle-std
+
+      - name: Run WPT smoke subset
+        working-directory: kedojs
+        run: make wpt-smoke
+
+  security-smoke:
+    name: Security Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout KedoJS
+        uses: actions/checkout@v4
+        with:
+          path: kedojs
+
+      - name: Checkout rust-jsc
+        uses: actions/checkout@v4
+        with:
+          repository: kevincaicedo/rust-jsc
+          path: rust-jsc
+
+      - name: Install static JavaScriptCore build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            build-essential \
+            cmake \
+            file \
+            flex \
+            libatomic1 \
+            libicu-dev \
+            ninja-build \
+            perl \
+            python3 \
+            ruby
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build static rust-jsc JavaScriptCore
+        working-directory: kedojs
+        run: make build-rust-jsc-static
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kedojs -> target
+
+      - name: Run security smoke tests
+        working-directory: kedojs
+        run: make security-smoke
+
+  performance-preflight:
+    name: Performance Preflight
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout KedoJS
+        uses: actions/checkout@v4
+        with:
+          path: kedojs
+
+      - name: Check performance workload matrix
+        working-directory: kedojs
+        run: make perf-preflight
+
+  audit-sweeps:
+    name: Audit Sweeps
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout KedoJS
+        uses: actions/checkout@v4
+        with:
+          path: kedojs
+
+      - name: Checkout rust-jsc
+        uses: actions/checkout@v4
+        with:
+          repository: kevincaicedo/rust-jsc
+          path: rust-jsc
+
+      - name: Install ripgrep
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ripgrep
+
+      - name: Run Phase 0/1 audit sweeps
+        working-directory: kedojs
+        run: make audit-phase01

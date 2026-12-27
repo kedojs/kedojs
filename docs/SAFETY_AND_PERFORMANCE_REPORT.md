@@ -32,16 +32,47 @@ Total:         69 passed, 0 failed
 
 **Gaps:** `kedo_utils`, `kedo_macros`, `kedo_runtime`, `kedo_timers` have zero library-level tests. This is a correctness risk — see Section 5.
 
+**2026-06-05 status:** The historical test count above is stale for the
+current rust-jsc 1.0 migration branch. Linked runtime tests are currently
+blocked in this environment until the rust-jsc static JavaScriptCore artifact
+exists at `../rust-jsc/WebKit/WebKitBuild/RustJSC/JSCOnly/Release-Static/lib`
+or a checked local `RUST_JSC_ARCHIVE` is provided. CoreGTK/system
+JavaScriptCore is not KedoJS validation evidence.
+
+**Panic-boundary update:** Console callbacks now use an infallible best-effort
+formatter and contain no `unwrap` / `expect` release-path hits.
+`SimpleJobQueue::enqueue_future_job` reports unsupported futures through a
+native job error instead of panicking. `TimerQueue::poll_timers` no longer
+unwraps internal map, sleep, or waker state, and timer callbacks avoid
+argument-indexing panics for missing delay or clear arguments. `HttpRequest`
+incoming body conversion no longer unwraps a taken stream, and unbounded
+buffer-channel async writes return a fallible send result instead of reaching
+`unreachable!`. The std bundler and std-builder binary now report SWC
+load/resolve/parse/emit/output, scan, and bundle failures without panicking;
+CLI/test-runner runtime creation and JS error formatting are fallible.
+Stale commented panic-heavy URL/fs blocks were removed, and HTTP
+decoder/encoder polling no longer uses clippy-denied single-iteration loops.
+Console callbacks, timer globals, filesystem ops, runtime unhandled-rejection,
+CLI test completion, web module utilities, signal ops, stream resources,
+encoding/TextDecoder, fetch, HTTP request/server, and URL
+callbacks/constructors now use rust-jsc's role-injected typed
+callback/constructor signatures (`CallbackContext`, `ConstructorObject`,
+typed object/function/numeric/rest arguments, and typed returns). Invalid or
+exhausted signal resources now throw TypeError instead of silently returning.
+The remaining P1.5 evidence gap is linked callback conversion/exception tests
+in a JavaScriptCore environment; the broad text sweep now only finds helper,
+module-loader ABI, and class `has_instance` cases rather than ordinary native
+callback prefixes.
+Remaining panic-boundary work is tracked in `docs/kedo-master-plan.md`.
+
 ---
 
 ## 2. Memory Safety Audit — Red Flags
 
-### 2.1 CRITICAL — `unsafe impl Send + Sync` on `TimerQueue` (timer_queue.rs:49-51)
+### 2.1 RESOLVED IN WORKING TREE — `unsafe impl Send + Sync` on `TimerQueue`
 
-```rust
-unsafe impl<T> Send for TimerQueue<T> where T: Clone {}
-unsafe impl<T> Sync for TimerQueue<T> where T: Clone {}
-```
+The old implementation manually declared `TimerQueue<T>` as `Send` and `Sync`
+even though it contained `RefCell` and `Cell` state.
 
 **Problem:** `TimerQueue` contains `RefCell<BTreeMap<...>>`, `RefCell<HashMap<...>>`, `RefCell<Option<Waker>>` and `Cell<usize>`. None of these are `Sync`. Declaring `Sync` means multiple threads could call `borrow_mut()` on the same `RefCell` simultaneously, causing **undefined behavior** (not a panic — the `RefCell` runtime check is only valid on a single thread).
 
@@ -54,7 +85,13 @@ unsafe impl<T> Sync for TimerQueue<T> where T: Clone {}
 - If `Arc` is needed for `JSContext::set_shared_data`, wrap it in a `thread_local!` or add `Mutex` for the interior state.
 - **Never** add `unsafe impl Sync` to a type containing `RefCell`.
 
-### 2.2 HIGH — `unsafe Pin::new_unchecked` in `TimerQueue::poll_timers` (timer_queue.rs:241)
+**2026-06-05 status:** Implemented for the Phase 0/1 migration pass.
+`CoreState` now stores the timer queue in `Rc<TimerQueue<_>>`, and the unsafe
+`Send` / `Sync` impls were removed from `packages/kedo_std/timer_queue.rs`.
+Static validation still needs a local or released rust-jsc JavaScriptCore
+archive for `rust_jsc_sys v1.0.0`.
+
+### 2.2 RESOLVED IN WORKING TREE — `unsafe Pin::new_unchecked` in `TimerQueue::poll_timers`
 
 ```rust
 let pin = unsafe {
@@ -70,31 +107,62 @@ let pin = unsafe {
 
 **Recommendation:** Store the `Sleep` as `Pin<Box<Sleep>>` or use `tokio::time::Sleep` behind a `Box::pin()` instead of `RefCell<Option<Sleep>>`. This eliminates the unsafe entirely.
 
+**2026-06-05 status:** Implemented for the Phase 0/1 migration pass. The timer
+queue now stores `Pin<Box<Sleep>>`, so the pinning invariant is encoded in the
+field type instead of an unsafe block.
+
 ### 2.3 HIGH — `downcast_ref_mut` Mutable Aliasing (kedo_utils/utils.rs:121)
 
 ```rust
-pub unsafe fn downcast_ref_mut<T: 'static>(this: &JSObject) -> Option<&mut T> {
-    unsafe { this.get_private_data_mut::<T>() }
+pub fn downcast_ref_mut<T: 'static>(
+    this: &JSObject,
+) -> Option<PrivateDataMut<'_, T>> {
+    this.get_private_data_mut::<T>()
+}
 ```
 
-**Problem:** This creates a `&mut T` from a `&JSObject`. If the same JS object is referenced elsewhere (e.g., closures, GC roots), two `&mut T` references can exist simultaneously → undefined behavior per Rust's aliasing rules.
+**Problem:** The old helper created a raw `&mut T` from a `&JSObject`. If the
+same JS object was referenced elsewhere, two mutable references could exist at
+the same time. The current guard-returning API reduces that aliasing risk, but
+callers still need to keep mutable private-data borrows scoped to synchronous
+callbacks.
 
-**Current safety:** Every call site is a synchronous JS callback where JS guarantees single-threaded exclusive access to the object during the callback. The `// SAFETY:` comments document this. **However**, there's no compile-time guarantee and one incorrect call in an async context would be silent UB.
+**2026-06-05 status:** Improved in the Phase 0/1 migration pass. The helper now
+returns rust-jsc's `PrivateDataMut` guard instead of a raw `&mut T`, so active
+borrows are tracked by the shared private-data wrapper and take/drop/replace
+operations refuse borrowed data. The wrapper is no longer an unsafe KedoJS API;
+the remaining unsafe private-data restore operation is centralized in a private
+`restore_private_data` helper inside `kedo_utils`. Call sites still need
+per-resource lifecycle tests and typed wrappers where async ownership is
+involved.
 
 **Recommendation:** 
-- For synchronous callbacks: the current pattern is acceptable with SAFETY comments.
+- For synchronous callbacks: the current guard-returning pattern is acceptable.
 - For async work: the take/restore pattern (already implemented in `channel_op_read`, `op_read_decoded_stream`, `op_read_async_request_event`) is the correct approach. **Do not use `downcast_ref_mut` across await points.**
 - Consider adding a debug-mode assertion (e.g., a borrow flag) to catch double-mutable-access at runtime.
 
-### 2.4 MEDIUM — `ManuallyDrop` Wrappers (kedo_utils/utils.rs)
+### 2.4 RESOLVED IN WORKING TREE — `ManuallyDrop` Usage In Typed-Array Bridges
 
-`ManuallyDropArc<T>`, `ManuallyDropClone<T>`, `ManuallyDropRc<T>` exist as wrappers around `ManuallyDrop`. These prevent drop from running, which means:
-- If the inner value is never explicitly taken/dropped, it leaks.
-- If `take()` is called twice, double-free → SEGV.
+The unused `ManuallyDropArc<T>`, `ManuallyDropClone<T>`, and
+`ManuallyDropRc<T>` wrappers were removed in the Phase 0/1 migration pass after
+a workspace search showed they were only defined and re-exported. A follow-up
+audit verified that rust-jsc's `JSTypedArray::with_bytes` copies by delegating
+to `with_owned_bytes(bytes.to_vec(), ...)`, so KedoJS' old `ManuallyDrop`
+bridges leaked the original vector and then copied the bytes again.
 
-**Current safety:** `ManuallyDropClone` is used for state downcasting (now replaced with `&CoreState`). The remaining usages are `ManuallyDrop::new(bytes)` in `bytes_to_js_value` / `stream_codec.rs` where the bytes are handed to `JSTypedArray::with_bytes` which presumably takes ownership of the data.
+**2026-06-05 status:** Implemented for the Phase 0/1 migration pass.
+`kedo_utils::uint8_array_from_bytes` now routes byte-to-`Uint8Array`
+conversion through rust-jsc's safe `JSTypedArray::with_owned_bytes` transfer
+API. Stream, decoded-stream, fetch request, and fetch response bridges use this
+helper. Stream writes and TextDecoder paths now use safe `as_vec` copies rather
+than temporary JavaScriptCore byte-pointer unsafe calls. A package/CLI sweep for
+`ManuallyDrop`, `with_bytes_no_copy`, `bytes_from_value`, direct `.bytes()?`,
+and `JSTypedArray::with_bytes` returns no release-path hits.
 
-**Recommendation:** Audit whether `JSTypedArray::with_bytes` actually takes ownership or copies. If it copies, the `ManuallyDrop` is a memory leak. If it takes ownership, document it. Consider using `JSTypedArray::from_bytes` if available (copies, no ManuallyDrop needed), and benchmark the difference.
+**Recommendation:** Add linked runtime tests for BYOB views, fetch bodies,
+Buffer-style sources, file reads, and TextDecoder large-input behavior. Revisit
+borrowed byte views only after a same-workload benchmark shows the copy is a
+real bottleneck.
 
 ### 2.5 MEDIUM — `take_private_data` / `set_private_data` Lifecycle
 
@@ -105,20 +173,37 @@ The async pattern of:
 
 Is fundamentally sound but has these risks:
 - If the async task panics between steps 1 and 3, the data is leaked (never restored, never dropped).
-- If the JS object is GC'd between steps 1 and 3 (prevented by `protect()`/`unprotect()` — but if `protect()` is forgotten, SEGV).
-- If `set_private_data` fails (returns `false`), the data is dropped but the JS object is left in a broken state.
+- If the JS object is GC'd between steps 1 and 3 (now guarded with
+  `ProtectedObject`, but each async resource path still needs tests).
+- If `set_private_data` fails (`PrivateDataSetStatus::Unsupported` or
+  `Borrowed`), the data is dropped but the JS object is left in a broken state.
 
-**Current safety:** All call sites correctly protect/unprotect. The error paths do handle the failure case. This is sound.
+**Current safety:** Reusable async read resources now use
+`kedo_utils::InFlightPrivateData<T>`, which protects the JS object, owns the
+taken resource while the async read is pending, restores explicitly before the
+native callback observes the result, and attempts restore in `Drop` if the
+future is cancelled before completion. Direct `set_private_data` restore calls
+remain centralized in a private `restore_private_data` helper, which owns the
+local safety comment and returns `PrivateDataSetStatus` for the guard to check.
+Consume-only private data now uses `kedo_utils::OneShotPrivateData<T>`; the HTTP
+response sender uses it because `HttpResponseChannel::send` consumes the channel and
+intentionally leaves the JS sender object spent.
 
-**Recommendation:** No action needed. The comments and pattern are correct.
+**Recommendation:** Keep the centralized helper/guard and add lifecycle tests
+for cancellation, failed restore, wrong type, double read/send, and GC/drop
+order before marking P1.4 complete.
 
-### 2.6 LOW — `op_send_event_response` Consumes Private Data (server.rs:425)
+### 2.6 LOW — `op_send_event_response` Consumes Private Data
 
 ```rust
-let http_sender = match unsafe { sender.take_private_data::<HttpResponseChannel>() } {
+let http_sender = OneShotPrivateData::<HttpResponseChannel>::take(sender)?;
 ```
 
-Takes ownership permanently — the sender JS object becomes a dead shell. This is intentional (oneshot response) but if JS code calls this twice, it gets a "Invalid resource object" error instead of a crash. Safe.
+Takes ownership permanently through the consume-only helper. The sender JS
+object becomes a spent one-shot resource. This is intentional, and if JS code
+calls this twice it gets an "Invalid resource object" error instead of a crash.
+Linked lifecycle coverage for double-send and GC/drop order is still required
+before P1.4 is complete.
 
 ### 2.7 LOW — `Ordering::Relaxed` on Channel Close Flags
 
@@ -169,19 +254,26 @@ timers: RefCell<BTreeMap<Instant, Vec<TimerData>>>
 
 **Recommendation:** Benchmark before changing. BTreeMap's ordered iteration is used in `poll_timers` (line 182: `take_while`), which is elegant but not perf-critical.
 
-### 3.4 `bytes_to_js_value` — `ManuallyDrop` / Zero-Copy Question
+### 3.4 `bytes_to_js_value` — Owned `Uint8Array` Transfer
 
 ```rust
 fn bytes_to_js_value(ctx: &JSContext, bytes: Vec<u8>) -> JSResult<JSValue> {
-    let mut bytes = ManuallyDrop::new(bytes);
-    let chunk = JSTypedArray::with_bytes(ctx, bytes.as_mut_slice(), ...)?;
+    let chunk = uint8_array_from_bytes(ctx, bytes)?.into();
 ```
 
-If `JSTypedArray::with_bytes` **copies** the data, then `ManuallyDrop` is a **memory leak** (original Vec is never freed). If it takes ownership via the pointer, it's correct.
+The old `ManuallyDrop` bridge was both a memory leak and an extra copy because
+`JSTypedArray::with_bytes` copies into owned backing storage. The current bridge
+uses `JSTypedArray::with_owned_bytes`, so an already-owned `Vec<u8>` is
+transferred to JavaScriptCore with a Rust deallocator and no hidden lifetime
+transfer.
 
-**Impact:** Every stream chunk goes through this path. If it's copying + leaking, this is both a perf AND correctness bug.
+**Impact:** Stream chunks that already arrive as `Vec<u8>` avoid the extra copy
+and no longer leak. `bytes::Bytes` inputs still copy once into a `Vec<u8>`
+before transfer because JavaScriptCore needs owned mutable backing storage.
 
-**Action required:** Verify `with_bytes` semantics in rust-jsc. Add a unit test that checks for leaks.
+**Action required:** Add linked runtime coverage and benchmark the
+TextDecoder/stream/fetch byte paths before introducing any unsafe borrowed
+fast path.
 
 ### 3.5 `AsyncJobQueue` — `FuturesUnordered` Polling
 
@@ -197,23 +289,25 @@ futures: FuturesUnordered<FutureJobWrapper>,
 
 **Recommendation:** Benchmark with 100+ concurrent requests. If polling becomes a bottleneck, switch to `tokio::task::LocalSet::spawn_local` for futures.
 
-### 3.6 `CoreState::clone()` — Excessive Arc Cloning
+### 3.6 `CoreState::clone()` — JS-thread Rc Cloning
 
 ```rust
 impl Clone for CoreState {
     fn clone(&self) -> Self {
         CoreState {
-            job_queue: self.job_queue.clone(),       // Arc::clone (atomic inc)
+            job_queue: self.job_queue.clone(),       // Rc::clone
             module_loader: self.module_loader.clone(), // Rc::clone (inc)
-            timer_queue: self.timer_queue.clone(),    // Arc::clone (atomic inc)
-            class_manager: self.class_manager.clone(), // Arc::clone (atomic inc)
-            proto_manager: self.proto_manager.clone(), // Arc::clone (atomic inc)
+            timer_queue: self.timer_queue.clone(),    // Rc::clone
+            class_manager: self.class_manager.clone(), // Rc::clone
+            proto_manager: self.proto_manager.clone(), // Rc::clone
         }
     }
 }
 ```
 
-Called once at startup. Not a hot path. No concern.
+Called once at startup. The Phase 0/1 migration moved `CoreState` to
+JS-thread-local `Rc` ownership, so this no longer performs atomic reference
+counting or implies cross-thread JavaScriptCore access. Not a hot path.
 
 ### 3.7 `poll_timers` — Callback `clone()` for Interval Timers
 
@@ -370,7 +464,7 @@ hyperfine --warmup=5 --min-runs=10 \
 
 ### 5.1 `kedo_core` (11 tests) ✓
 
-**Coverage:** Job queue (enqueue, ordering, async, waker, prevent_exit), module loader (synthetic, FS, resolver). Good.
+**Coverage:** Job queue (enqueue, ordering, async, waker, prevent_exit), module loader (synthetic, FS, resolver). The module-loader fixture now type-checks explicit synthetic default and named exports through the rust-jsc typed loader path.
 
 **Gap:** `ClassTable` has no unit tests (just exercised transitively). `ProtoTable` has no tests. `CoreState` has no tests.
 
@@ -383,14 +477,19 @@ hyperfine --warmup=5 --min-runs=10 \
 
 **Coverage:** Comprehensive — channels (bounded/unbounded, sync/async, close, completion), HTTP (fetch, server, request/response, auth, redirects, compression, encoder/decoder), TCP. Excellent.
 
-**Gap:** `TimerQueue` has zero tests. This is one of the most complex and unsafe components.
+**Coverage:** `TimerQueue` now has focused unit tests for blocking clear,
+nonblocking liveness, due timeout polling, and interval requeueing.
+Focused request-body and buffer-channel unit-test filters also pass after the
+latest panic-boundary cleanup.
 
-**Action:** Add:
-- Timer add/fire/clear
-- Interval repeat  
-- `poll_timers` with mock waker
-- Concurrent timer handling
-- Edge cases: zero duration, clear before fire, clear during fire
+**Gap:** JS-level timer lifecycle/ref/unref/shutdown tests still require linked
+JavaScriptCore validation.
+
+**Action:** Add integration coverage for:
+- JS `setTimeout` / `clearTimeout`
+- JS `setInterval` / `clearInterval`
+- runtime shutdown behavior with blocking and nonblocking timers
+- edge cases: zero duration, clear before fire, clear during fire
 
 ### 5.3 `kedo_web` (2 tests)
 
@@ -415,12 +514,13 @@ hyperfine --warmup=5 --min-runs=10 \
 
 **Coverage:** Zero.
 
-**Gap:** `downcast_ref`, `downcast_ref_mut`, `drop_ptr`, `ManuallyDropClone`, `ManuallyDropArc` — all untested.
+**Gap:** `downcast_ref` and `downcast_ref_mut` need direct unit coverage. The
+dead raw-pointer `drop_ptr` helper and unused `ManuallyDropClone` /
+`ManuallyDropArc` wrappers were removed from the working tree.
 
 **Action:** Add:
 - `downcast_ref` with correct/incorrect type
-- `ManuallyDropClone` new/take/deref
-- `drop_ptr` with valid/null pointer
+- `downcast_ref_mut` with correct/incorrect type and borrow-guard behavior
 
 ### 5.5 `kedo_timers` (0 tests)
 
@@ -441,7 +541,7 @@ hyperfine --warmup=5 --min-runs=10 \
 - `evaluate_script` basic expression
 - `evaluate_module_from_source` with import
 - `garbage_collect` doesn't crash
-- Drop cleanup (set_shared_data(()) on drop)
+- Drop cleanup through `JSGlobalContext` shared-data cleanup
 
 ---
 
@@ -453,8 +553,9 @@ Every code change must answer these questions before merging:
 
 - [ ] **No new `unsafe`** blocks without `// SAFETY:` comment documenting the invariant
 - [ ] **No `downcast_ref_mut` across await points** — use take/restore instead
-- [ ] **No `unsafe impl Send/Sync`** on types with `RefCell`/`Cell` interior
-- [ ] **`ManuallyDrop` justified** — document what takes ownership
+- [x] **No `unsafe impl Send/Sync`** on `TimerQueue` with `RefCell`/`Cell` interior
+- [x] **Dead raw-pointer drop helpers removed** — no `drop_ptr` / `drop_raw`
+  helper remains in `kedo_utils`
 - [ ] **`protect()`/`unprotect()`** balanced on every code path (including error paths)
 
 ### 6.2 Performance Checklist
@@ -478,7 +579,7 @@ Every code change must answer these questions before merging:
 | `FxHashMap` for ClassTable | TypeId is u128, fx-hash is identity-like for uniform keys. O(1) amortized lookup. | BTreeMap | O(log n) with worse cache locality for <100 entries |
 | `Arc<AtomicBool>` for channel close | Needs to be `Send` for tokio channel writer. `Rc<Cell<bool>>` is not `Send`. | `Rc<Cell<bool>>` | Breaks `Send` bound on async futures |
 | Take/restore pattern for async ops | `&mut T` across await is UB if JS object is accessed concurrently | Keep `downcast_ref_mut` | Cannot hold `&mut` across await — Rust prevents it, and it's UB |
-| `ManuallyDrop` for typed arrays | `JSTypedArray::with_bytes` may take ownership of the buffer (zero-copy) | Copy via `from_bytes` | Potential performance regression — needs benchmarking |
+| Owned byte transfer for typed arrays | KedoJS now uses `uint8_array_from_bytes` over rust-jsc's owned typed-array API, avoiding temporary pointer ownership in KedoJS. | Borrowed/no-copy views | Reintroduce only with linked lifecycle tests and benchmarks for hot paths. |
 | Removed explicit finalizers | `rust-jsc` auto-finalizes via typed `build::<T>()` — manual finalizers were redundant | Keep manual finalizers | Duplicate cleanup, risk of double-free |
 | `Ordering::Relaxed` for atomics | Single-threaded runtime, cross-thread ordering irrelevant | `Acquire/Release` | No performance difference on ARM, but `Relaxed` signals intent |
 
@@ -486,10 +587,10 @@ Every code change must answer these questions before merging:
 
 ## Next Steps (Priority Order)
 
-1. **[IMMEDIATE]** Verify `JSTypedArray::with_bytes` ownership semantics — this is either a leak or correct zero-copy. Check rust-jsc source.
-2. **[HIGH]** Add `TimerQueue` unit tests — most complex unsafe component with zero coverage.
+1. **[IMMEDIATE]** Add linked runtime coverage for BYOB views, fetch body bytes, file reads, and TextDecoder large-input behavior.
+2. **[HIGH]** Add JS-level timer lifecycle/ref/unref/shutdown tests once JavaScriptCore linked validation is available.
 3. **[HIGH]** Set up `criterion` benchmarks for channels, class table, timer polling.
 4. **[MEDIUM]** Add `kedo_web` integration tests for stream ops.
-5. **[MEDIUM]** Consider replacing `TimerQueue`'s `unsafe impl Send+Sync` with `Rc` or proper synchronization.
+5. **[MEDIUM]** Continue removing or documenting remaining release-path HTTP/file/URL/header panic sites.
 6. **[LOW]** Add `kedo_utils` unit tests for downcast helpers.
-7. **[LOW]** Replace `Pin::new_unchecked` in `TimerQueue` with `Box::pin`.
+7. **[LOW]** Add regression coverage for `Pin<Box<Sleep>>` timer polling behavior.

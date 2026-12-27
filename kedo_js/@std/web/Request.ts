@@ -12,7 +12,7 @@ import {
     createDependentAbortSignal,
     newAbortSignal,
 } from "./AbortSignal";
-import { extractBody, mixinBody } from "./Body";
+import { cloneBody, extractBody, isBodyUnusable, mixinBody } from "./Body";
 import {
     _headers,
     _illegalConstructor,
@@ -21,7 +21,8 @@ import {
     _requestBody,
     _signal,
     decodedStreamToReadableStream,
-    HTTP_METHODS,
+    isSimpleHTTPMethod,
+    normalizeHTTPMethod,
 } from "./commons";
 import {
     emptyHeader,
@@ -45,17 +46,38 @@ type InnerRequest = {
     // priority: RequestPriority;
     origin: string;
     referrer: string;
-    // referrerPolicy: ReferrerPolicy;
+    referrerPolicy: ReferrerPolicy;
     mode: RequestMode;
     useCORSPreflightFlag?: boolean;
     redirect: RequestRedirect;
     cache: RequestCache;
-    // integrity: string;
+    credentials: RequestCredentials;
+    integrity: string;
     urlList: URL[];
     currentURL: URL;
     redirectCount: number;
     done?: boolean;
     timingAllowFailedFlag?: boolean;
+};
+
+const cloneURLList = (urlList: URL[]): URL[] =>
+    urlList.map((url) => new URL(url.href));
+
+const cloneInnerRequest = (
+    request: InnerRequest,
+    body: Uint8Array | ExtractedBody | null,
+): InnerRequest => {
+    const urlList = cloneURLList(request.urlList);
+    return {
+        ...request,
+        url: new URL(request.url.href),
+        header_list: request.header_list.map(([name, value]) => [name, value]),
+        body,
+        urlList,
+        get currentURL() {
+            return this.urlList[this.urlList.length - 1];
+        },
+    };
 };
 
 // https://fetch.spec.whatwg.org/#request-class
@@ -72,9 +94,12 @@ const defaultInnerRequest = (parsedURL: URL): InnerRequest => {
         // priority: "auto",
         origin: "client",
         referrer: "client",
+        referrerPolicy: "",
         mode: "no-cors",
         redirect: "follow",
         cache: "default",
+        credentials: "same-origin",
+        integrity: "",
         urlList: [new URL(parsedURL.href)],
         get currentURL() {
             return this.urlList[this.urlList.length - 1];
@@ -100,6 +125,9 @@ class Request {
             // 4. If input is a string, then:
             // 4.1. Let parsedURL be the result of parsing input with baseURL.
             const parsedURL = new URL(input);
+            if (parsedURL.username !== "" || parsedURL.password !== "") {
+                throw new TypeError("Request URL cannot include credentials.");
+            }
             // 4.2. Set request to parsedURL.
             request = defaultInnerRequest(parsedURL);
             // 4.3. Set fallbackMode to "cors".
@@ -130,30 +158,74 @@ class Request {
 
             request.origin = "client";
             request.referrer = "client";
-            // request.referrerPolicy = "";
+            request.referrerPolicy = "";
             request.url = request.currentURL;
             request.urlList = [request.url];
         }
 
         // 14. If init["referrer"] exists, then:
+        if (
+            (init as any)?.window !== undefined &&
+            (init as any).window !== null
+        ) {
+            throw new TypeError("Invalid window.");
+        }
+
         if (init?.referrer !== undefined) {
             // TODO: revisit this implementation
             let referrer = init.referrer;
             if (referrer === "") {
-                referrer = "no-referrer";
+                request.referrer = "no-referrer";
+            } else if (referrer === "about:client") {
+                request.referrer = "client";
             } else {
-                request.referrer = referrer;
+                request.referrer = new URL(referrer).href;
             }
         }
 
-        // request.referrerPolicy = init?.referrerPolicy ?? request.referrerPolicy;
+        if (init?.referrerPolicy !== undefined) {
+            if (
+                init.referrerPolicy !== "" &&
+                init.referrerPolicy !== "no-referrer" &&
+                init.referrerPolicy !== "no-referrer-when-downgrade" &&
+                init.referrerPolicy !== "same-origin" &&
+                init.referrerPolicy !== "origin" &&
+                init.referrerPolicy !== "strict-origin" &&
+                init.referrerPolicy !== "origin-when-cross-origin" &&
+                init.referrerPolicy !== "strict-origin-when-cross-origin" &&
+                init.referrerPolicy !== "unsafe-url"
+            ) {
+                throw new TypeError("Invalid referrer policy.");
+            }
+
+            request.referrerPolicy = init.referrerPolicy;
+        }
 
         let mode = init?.mode ?? fallbackMode ?? "cors";
-        if (request.mode === "navigate") throw new TypeError("Invalid mode.");
+        if (
+            mode !== "same-origin" &&
+            mode !== "no-cors" &&
+            mode !== "cors"
+        ) {
+            throw new TypeError("Invalid mode.");
+        }
         request.mode = mode;
 
-        // request.credentials = init?.credentials ?? request.credentials;
-        request.cache = init?.cache ?? request.cache;
+        if (init?.cache !== undefined) {
+            if (
+                init.cache !== "default" &&
+                init.cache !== "no-store" &&
+                init.cache !== "reload" &&
+                init.cache !== "no-cache" &&
+                init.cache !== "force-cache" &&
+                init.cache !== "only-if-cached"
+            ) {
+                throw new TypeError("Invalid cache mode.");
+            }
+
+            request.cache = init.cache;
+        }
+
         if (
             request.cache === "only-if-cached" &&
             request.mode !== "same-origin"
@@ -161,18 +233,42 @@ class Request {
             throw new TypeError("Invalid cache mode.");
         }
 
-        request.redirect = init?.redirect ?? request.redirect;
-        // request.integrity = init?.integrity ?? request.integrity;
+        if (init?.credentials !== undefined) {
+            if (
+                init.credentials !== "omit" &&
+                init.credentials !== "same-origin" &&
+                init.credentials !== "include"
+            ) {
+                throw new TypeError("Invalid credentials.");
+            }
+
+            request.credentials = init.credentials;
+        }
+
+        if (init?.redirect !== undefined) {
+            if (
+                init.redirect !== "follow" &&
+                init.redirect !== "error" &&
+                init.redirect !== "manual"
+            ) {
+                throw new TypeError("Invalid redirect.");
+            }
+
+            request.redirect = init.redirect;
+        }
+        if (init?.integrity !== undefined) {
+            request.integrity = String(init.integrity);
+        }
         if (init?.keepalive !== undefined) {
-            request.keepalive = init.keepalive;
+            request.keepalive = Boolean(init.keepalive);
         }
 
         if (init?.method !== undefined) {
-            let method = init.method;
-            if (!HTTP_METHODS[method as keyof typeof HTTP_METHODS]) {
-                throw new TypeError("Invalid method.");
-            }
-            request.method = HTTP_METHODS[method as keyof typeof HTTP_METHODS];
+            request.method = normalizeHTTPMethod(String(init.method));
+        }
+
+        if (request.mode === "no-cors" && !isSimpleHTTPMethod(request.method)) {
+            throw new TypeError("Invalid method.");
         }
 
         if (init?.signal) {
@@ -282,7 +378,19 @@ class Request {
     }
 
     get referrer(): string {
+        if (this[_request].referrer === "client") {
+            return "about:client";
+        }
+
+        if (this[_request].referrer === "no-referrer") {
+            return "";
+        }
+
         return this[_request].referrer;
+    }
+
+    get referrerPolicy(): ReferrerPolicy {
+        return this[_request].referrerPolicy;
     }
 
     get mode(): RequestMode {
@@ -305,18 +413,42 @@ class Request {
         return this[_signal];
     }
 
-    get duplex(): string {
+    get duplex(): RequestDuplex {
         return "half";
     }
 
     get credentials(): RequestCredentials {
-        return "same-origin";
+        return this[_request].credentials;
     }
 
-    // TODO: Implement the clone method after supporting the tee method for ReadableStream
+    get integrity(): string {
+        return this[_request].integrity;
+    }
+
     // https://fetch.spec.whatwg.org/#ref-for-dom-request-clone
     clone(): Request {
-        throw new Error("Request.clone method not implemented.");
+        if ((this as any).bodyUsed || isBodyUnusable(this[_request].body)) {
+            throw new TypeError("Body has already been consumed.");
+        }
+
+        const clonedBody = cloneBody(this[_request].body);
+        if (clonedBody.original !== this[_request].body) {
+            this[_request].body = clonedBody.original;
+            mixinBody(this, _requestBody as any);
+        }
+
+        const cloned = new Request(_illegalConstructor as any);
+        cloned[_request] = cloneInnerRequest(this[_request], clonedBody.clone);
+        cloned[_signal] = createDependentAbortSignal([this.signal]);
+        cloned[_headers] = new Headers([]);
+        fillHeadersMapFrom(
+            cloned[_request].header_list,
+            cloned[_headers],
+            "request",
+        );
+        cloned[_request].header_list = headerInnerList(cloned[_headers]);
+        mixinBody(cloned, _requestBody as any);
+        return cloned;
     }
 }
 
@@ -400,6 +532,10 @@ class InnerRequestResource {
         return "client";
     }
 
+    get referrerPolicy(): ReferrerPolicy {
+        return "";
+    }
+
     get mode(): RequestMode {
         return "cors";
     }
@@ -414,6 +550,14 @@ class InnerRequestResource {
 
     get cache(): RequestCache {
         return "default";
+    }
+
+    get credentials(): RequestCredentials {
+        return "same-origin";
+    }
+
+    get integrity(): string {
+        return "";
     }
 
     get urlList() {

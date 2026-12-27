@@ -1,43 +1,33 @@
-use kedo_core::{downcast_state, ClassTable, ProtoTable};
+use kedo_core::{try_state, ClassTable, ProtoTable};
 use kedo_utils::{downcast_ref, downcast_ref_mut, map_err_from_option};
 use rust_jsc::{
-    callback, class::ClassError, constructor, has_instance, JSClass,
-    JSClassAttribute, JSContext, JSError, JSFunction, JSObject, JSResult, JSValue,
-    PropertyDescriptorBuilder,
+    callback, class::ClassError, constructor, has_instance, CallbackContext,
+    ConstructorObject, JSClass, JSClassAttribute, JSContext, JSError, JSFunction,
+    JSObject, JSResult, JSValue, PropertyDescriptorBuilder, ThisObject,
 };
+use std::fmt;
 use url::{ParseError, Url};
 
-pub fn parse_url(ctx: &JSContext, args: &[JSValue]) -> JSResult<Url> {
-    let url = match args.get(0) {
-        Some(url) => url.as_string()?.to_string(),
-        None => {
-            return Err(JSError::new_typ(&ctx, "Expected 1 argument")?);
-        }
-    };
-
-    let mut base_url: Option<Url> = None;
-    let base_url_arg = match args.get(1) {
-        Some(base_url) => {
-            if base_url.is_null() || base_url.is_undefined() {
-                None
-            } else {
-                Some(base_url.as_string()?.to_string())
-            }
-        }
-        None => None,
-    };
-
-    if let Some(base_url_arg) = base_url_arg {
-        base_url = match Url::parse(&base_url_arg.as_str()) {
+pub fn parse_url(
+    ctx: &JSContext,
+    url: String,
+    base_url: Option<String>,
+) -> JSResult<Url> {
+    let mut parsed_base_url: Option<Url> = None;
+    if let Some(base_url) = base_url {
+        parsed_base_url = match Url::parse(base_url.as_str()) {
             Ok(url) => Some(url),
-            Err(e) => return Err(JSError::new_typ(&ctx, e.to_string())?),
+            Err(e) => return Err(JSError::new_typ(ctx, e.to_string())?),
         }
     }
 
-    match Url::options().base_url(base_url.as_ref()).parse(&url) {
-        Ok(url) => return Ok(url),
-        Err(e) => return Err(JSError::new_typ(&ctx, e.to_string())?),
-    };
+    match Url::options()
+        .base_url(parsed_base_url.as_ref())
+        .parse(&url)
+    {
+        Ok(url) => Ok(url),
+        Err(e) => Err(JSError::new_typ(ctx, e.to_string())?),
+    }
 }
 
 pub struct ParsedUrl(Url);
@@ -47,8 +37,8 @@ impl ParsedUrl {
         self.0.scheme()
     }
 
-    pub fn set_scheme(&mut self, scheme: &str) {
-        self.0.set_scheme(scheme).unwrap();
+    pub fn set_scheme(&mut self, scheme: &str) -> Result<(), ()> {
+        self.0.set_scheme(scheme)
     }
 
     pub fn username(&self) -> &str {
@@ -110,9 +100,11 @@ impl ParsedUrl {
     pub fn origin(&self) -> String {
         self.0.origin().unicode_serialization()
     }
+}
 
-    pub fn to_string(&self) -> String {
-        self.0.to_string()
+impl fmt::Display for ParsedUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -127,9 +119,7 @@ impl UrlRecord {
         manager: &mut ClassTable,
         ctx: &JSContext,
     ) -> Result<(), ClassError> {
-        let class = manager
-            .get::<UrlRecord>()
-            .expect("UrlRecord class not found");
+        let class = manager.get::<UrlRecord>().ok_or(ClassError::CreateFailed)?;
 
         let template_object = class.object::<ParsedUrl>(ctx, None);
         Self::set_properties(ctx, &template_object)
@@ -139,17 +129,15 @@ impl UrlRecord {
     }
 
     pub fn template_object(ctx: &JSContext, scope: &JSObject) -> JSResult<()> {
-        let state = downcast_state(ctx);
-        let template_object = state
-            .protos()
-            .get(UrlRecord::PROTO_NAME)
-            .expect("UrlRecordPrototype not found");
+        let state = try_state(ctx)?;
+        let template_object = match state.protos().get(UrlRecord::PROTO_NAME) {
+            Some(template_object) => template_object,
+            None => {
+                return Err(JSError::new_typ(ctx, "UrlRecordPrototype is not defined")?)
+            }
+        };
 
-        scope.set_property(
-            UrlRecord::CLASS_NAME,
-            &template_object,
-            Default::default(),
-        )?;
+        scope.set_property(UrlRecord::CLASS_NAME, template_object, Default::default())?;
         Ok(())
     }
 
@@ -166,8 +154,11 @@ impl UrlRecord {
     }
 
     pub fn is(ctx: &JSContext, object: &JSObject) -> JSResult<bool> {
-        let state = downcast_state(ctx);
-        let class = state.classes().get::<Self>().unwrap();
+        let state = try_state(ctx)?;
+        let class = match state.classes().get::<Self>() {
+            Some(class) => class,
+            None => return Err(JSError::new_typ(ctx, "UrlRecord class not found")?),
+        };
         object.is_object_of_class(class)
     }
 
@@ -188,30 +179,23 @@ impl UrlRecord {
             .configurable(false)
             .build();
 
-        let function = JSFunction::callback(&ctx, Some("get"), Some(Self::get));
+        let function = JSFunction::callback(ctx, Some("get"), Some(Self::get));
         this.set_property("get", &function, descriptor)?;
 
-        let function = JSFunction::callback(&ctx, Some("set"), Some(Self::set));
+        let function = JSFunction::callback(ctx, Some("set"), Some(Self::set));
         this.set_property("set", &function, descriptor)?;
 
-        let function =
-            JSFunction::callback(&ctx, Some("toString"), Some(Self::to_string));
+        let function = JSFunction::callback(ctx, Some("toString"), Some(Self::to_string));
         this.set_property("toString", &function, descriptor)?;
 
         Ok(())
     }
 
     #[callback]
-    fn get(
-        ctx: JSContext,
-        _: JSObject,
-        this: JSObject,
-        args: &[JSValue],
-    ) -> JSResult<JSValue> {
-        let parsed_url = downcast_ref::<ParsedUrl>(&this).unwrap();
-        let key = match args.get(0) {
-            Some(value) => value.as_string()?.to_string(),
-            None => return Err(JSError::new_typ(&ctx, "Invalid argument")?),
+    fn get(ctx: CallbackContext, this: ThisObject, key: String) -> JSResult<JSValue> {
+        let parsed_url = match downcast_ref::<ParsedUrl>(this.as_object()) {
+            Some(parsed_url) => parsed_url,
+            None => return Err(JSError::new_typ(&ctx, "Invalid object")?),
         };
 
         let value = match key.as_str() {
@@ -244,49 +228,69 @@ impl UrlRecord {
 
     #[callback]
     fn set(
-        ctx: JSContext,
-        _: JSObject,
-        this: JSObject,
-        args: &[JSValue],
-    ) -> JSResult<JSValue> {
-        // SAFETY: URL set operations require &mut self.
-        let parsed_url = unsafe { downcast_ref_mut::<ParsedUrl>(&this) }.unwrap();
-        let key = match args.get(0) {
-            Some(value) => value.as_string()?.to_string(),
-            None => return Err(JSError::new_typ(&ctx, "Invalid argument")?),
+        ctx: CallbackContext,
+        this: ThisObject,
+        key: String,
+        value: JSValue,
+    ) -> JSResult<()> {
+        let mut parsed_url = match downcast_ref_mut::<ParsedUrl>(this.as_object()) {
+            Some(parsed_url) => parsed_url,
+            None => return Err(JSError::new_typ(&ctx, "Invalid object")?),
         };
 
-        let value: Option<String> = match args.get(1) {
-            Some(value) => value
-                .is_string()
-                .then(|| value.as_string().unwrap().to_string()),
-            None => return Err(JSError::new_typ(&ctx, "Invalid argument")?),
+        let value: Option<String> = if value.is_string() {
+            Some(value.as_string()?.to_string())
+        } else {
+            None
         };
 
         match key.as_str() {
-            "scheme" => parsed_url.set_scheme(map_err_from_option(&ctx, value)?.as_str()),
-            "username" => parsed_url
-                .set_username(map_err_from_option(&ctx, value)?.as_str())
-                .map_err(|_| JSError::new_typ(&ctx, "Invalid argument").unwrap())?,
-            "password" => parsed_url
-                .set_password(value.as_deref())
-                .map_err(|_| JSError::new_typ(&ctx, "Invalid argument").unwrap())?,
-            "host" => parsed_url
-                .set_host_str(value.as_deref())
-                .map_err(|_| JSError::new_typ(&ctx, "Invalid argument").unwrap())?,
+            "scheme" => {
+                if parsed_url
+                    .set_scheme(map_err_from_option(&ctx, value)?.as_str())
+                    .is_err()
+                {
+                    return Err(JSError::new_typ(&ctx, "Invalid argument")?);
+                }
+            }
+            "username" => {
+                if parsed_url
+                    .set_username(map_err_from_option(&ctx, value)?.as_str())
+                    .is_err()
+                {
+                    return Err(JSError::new_typ(&ctx, "Invalid argument")?);
+                }
+            }
+            "password" => {
+                if parsed_url.set_password(value.as_deref()).is_err() {
+                    return Err(JSError::new_typ(&ctx, "Invalid argument")?);
+                }
+            }
+            "host" => {
+                if parsed_url.set_host_str(value.as_deref()).is_err() {
+                    return Err(JSError::new_typ(&ctx, "Invalid argument")?);
+                }
+            }
             "path" => parsed_url.set_path(map_err_from_option(&ctx, value)?.as_str()),
             "port" => {
                 // let port_value = UrlRecord::set_port(&ctx, value)?;
                 match value {
                     Some(value) => {
-                        let port = value.parse::<u16>().map_err(|_| {
-                            JSError::new_typ(&ctx, "Invalid argument").unwrap()
-                        })?;
+                        let port = match value.parse::<u16>() {
+                            Ok(port) => port,
+                            Err(_) => {
+                                return Err(JSError::new_typ(&ctx, "Invalid argument")?)
+                            }
+                        };
 
-                        parsed_url.set_port(Some(port)).unwrap();
+                        if parsed_url.set_port(Some(port)).is_err() {
+                            return Err(JSError::new_typ(&ctx, "Invalid argument")?);
+                        }
                     }
                     None => {
-                        parsed_url.set_port(None).unwrap();
+                        if parsed_url.set_port(None).is_err() {
+                            return Err(JSError::new_typ(&ctx, "Invalid argument")?);
+                        }
                     }
                 }
             }
@@ -295,32 +299,33 @@ impl UrlRecord {
             _ => return Err(JSError::new_typ(&ctx, "Invalid argument")?),
         };
 
-        Ok(JSValue::undefined(&ctx))
+        Ok(())
     }
 
     #[callback]
-    fn to_string(
-        ctx: JSContext,
-        _: JSObject,
-        this: JSObject,
-        _: &[JSValue],
-    ) -> JSResult<JSValue> {
-        let parsed_url = downcast_ref::<ParsedUrl>(&this)
-            .ok_or_else(|| JSError::new_typ(&ctx, "Invalid object").unwrap())?;
-        Ok(JSValue::string(&ctx, parsed_url.to_string()))
+    fn to_string(ctx: CallbackContext, this: ThisObject) -> JSResult<String> {
+        let parsed_url = match downcast_ref::<ParsedUrl>(this.as_object()) {
+            Some(parsed_url) => parsed_url,
+            None => return Err(JSError::new_typ(&ctx, "Invalid object")?),
+        };
+        Ok(parsed_url.to_string())
     }
 
     #[constructor]
     fn constructor(
-        ctx: JSContext,
-        constructor: JSObject,
-        args: &[JSValue],
-    ) -> JSResult<JSValue> {
-        let url: Url = parse_url(&ctx, args)?;
-        let state = downcast_state(&ctx);
-        let class = state.classes().get::<UrlRecord>().unwrap();
+        ctx: CallbackContext,
+        constructor: ConstructorObject,
+        url: String,
+        base_url: Option<String>,
+    ) -> JSResult<JSObject> {
+        let url: Url = parse_url(&ctx, url, base_url)?;
+        let state = try_state(&ctx)?;
+        let class = match state.classes().get::<UrlRecord>() {
+            Some(class) => class,
+            None => return Err(JSError::new_typ(&ctx, "UrlRecord class not found")?),
+        };
         let object = class.object::<ParsedUrl>(&ctx, Some(ParsedUrl(url)));
-        object.set_prototype(&constructor);
-        Ok(object.into())
+        object.set_prototype(constructor.as_object());
+        Ok(object)
     }
 }

@@ -1,18 +1,9 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use futures::task::noop_waker;
 use kedo_std::{TimerQueue, TimerType};
-use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+use std::task::Context;
 use tokio::runtime::Runtime;
 use tokio::time::Duration;
-
-/// Create a no-op waker for polling benchmarks.
-fn noop_waker() -> Waker {
-    fn noop(_: *const ()) {}
-    fn clone(p: *const ()) -> RawWaker {
-        RawWaker::new(p, &VTABLE)
-    }
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
-}
 
 /// Benchmark: TimerQueue::add_timer insertion.
 ///
@@ -67,7 +58,7 @@ fn bench_timer_clear(c: &mut Criterion) {
                         queue.add_timer(
                             Duration::from_millis(i * 10 + 1000),
                             TimerType::Timeout,
-                            i as u64,
+                            i,
                             None,
                         )
                     })
@@ -110,7 +101,7 @@ fn bench_timer_poll_no_expired(c: &mut Criterion) {
             queue.add_timer(
                 Duration::from_secs(3600 + i), // Far in the future
                 TimerType::Timeout,
-                i as u64,
+                i,
                 None,
             );
         }
@@ -166,12 +157,7 @@ fn bench_timer_is_empty(c: &mut Criterion) {
         let _guard = rt.enter();
         let queue = TimerQueue::<u64>::new();
         for i in 0..100 {
-            queue.add_timer(
-                Duration::from_secs(3600 + i),
-                TimerType::Timeout,
-                i as u64,
-                None,
-            );
+            queue.add_timer(Duration::from_secs(3600 + i), TimerType::Timeout, i, None);
         }
         b.iter(|| {
             black_box(queue.is_empty());

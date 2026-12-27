@@ -1,15 +1,20 @@
 use futures::StreamExt;
-use kedo_core::{downcast_state, enqueue_job, native_job};
+use kedo_core::{enqueue_job, native_job, try_state};
 use kedo_macros::js_class;
 use kedo_std::{StreamDecoder, StreamEncoder};
-use kedo_utils::{js_error, js_error_typ, js_undefined};
-use rust_jsc::{callback, JSContext, JSError, JSObject, JSResult, JSTypedArray, JSValue};
-use std::mem::ManuallyDrop;
+use kedo_utils::{
+    js_error, js_error_typ, js_undefined, uint8_array_from_bytes, InFlightPrivateData,
+};
+use rust_jsc::{
+    callback, CallbackContext, JSError, JSFunction, JSObject, JSResult, JSValue,
+    ProtectedObject,
+};
 
-/// | ---------------------- DecodedStreamResource ---------------------- |
+/// JavaScript-visible decoded stream resource.
 ///
-/// This class is used to create a JS object that wraps a decoded stream.
-/// The object is used to read the decoded stream in chunks.
+/// The private data is a `StreamDecoder`. `op_read_decoded_stream` temporarily
+/// removes it with `InFlightPrivateData`, reads the next decoded chunk, restores
+/// the decoder, and only then calls back into JavaScript.
 #[js_class(
     resource = StreamDecoder,
 )]
@@ -17,51 +22,44 @@ pub struct DecodedStreamResource {}
 
 #[callback]
 pub fn op_read_decoded_stream(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
+    ctx: CallbackContext,
     resource: JSObject,
-    callback: JSObject,
-) -> JSResult<JSValue> {
-    callback.protect();
-    resource.protect();
-    let state = downcast_state(&ctx);
-    // SAFETY: We take ownership during async work and restore before returning to JS.
-    let mut decoded_stream =
-        match unsafe { resource.take_private_data::<StreamDecoder>() } {
-            Some(stream) => stream,
-            None => {
+    callback: JSFunction,
+) -> JSResult<()> {
+    let callback = ProtectedObject::new(callback.into());
+    let state = try_state(&ctx)?;
+    let mut decoded_stream: InFlightPrivateData<StreamDecoder> =
+        match InFlightPrivateData::take(resource) {
+            Ok(stream) => stream,
+            Err(error) => {
                 return Err(js_error_typ!(
                     &ctx,
-                    "[Op:ReadDecoded] Invalid internal resource"
+                    format!("[Op:ReadDecoded] Invalid internal resource: {error}")
                 ))
             }
         };
 
     enqueue_job!(state, async move {
-        let result = decoded_stream.next().await;
+        let Some(decoded_stream_inner) = decoded_stream.data_mut() else {
+            return native_job!("op_read_decoded_stream", move |ctx| {
+                Err(js_error_typ!(
+                    &ctx,
+                    "[Op:ReadDecoded] Resource state missing"
+                ))
+            });
+        };
+        let result = decoded_stream_inner.next().await;
         native_job!("op_read_decoded_stream", move |ctx| {
-            // SAFETY: restoring ownership back to the same JS object.
-            let restored = unsafe { resource.set_private_data(decoded_stream) };
-            if !restored {
-                resource.unprotect();
-                callback.unprotect();
+            if let Err(error) = decoded_stream.restore() {
                 return Err(js_error_typ!(
                     &ctx,
-                    "[Op:ReadDecoded] Failed to restore resource state"
+                    format!("[Op:ReadDecoded] Failed to restore resource state: {error}")
                 ));
             }
 
             match result {
                 Some(Ok(bytes)) => {
-                    let mut bytes: ManuallyDrop<Vec<u8>> =
-                        ManuallyDrop::new(bytes.to_vec());
-                    let chunk = JSTypedArray::with_bytes(
-                        ctx,
-                        bytes.as_mut_slice(),
-                        rust_jsc::JSTypedArrayType::Uint8Array,
-                    )?
-                    .into();
+                    let chunk = uint8_array_from_bytes(ctx, bytes.to_vec())?.into();
                     callback.call(None, &[js_undefined!(&ctx), chunk])?;
                 }
                 Some(Err(err)) => {
@@ -72,20 +70,18 @@ pub fn op_read_decoded_stream(
                     callback.call(None, &[])?;
                 }
             }
-
-            resource.unprotect();
-            callback.unprotect();
             Ok(())
         })
     });
 
-    Ok(js_undefined!(&ctx))
+    Ok(())
 }
 
-/// | ---------------------- EncodedStreamResource ---------------------- |
+/// JavaScript-visible encoded stream resource.
 ///
-/// This class is used to create a JS object that wraps an encoded stream.
-/// The object is used to read the encoded stream in chunks.
+/// The private data is a `StreamEncoder`. It is currently a resource shell for
+/// future encoded stream operations; add lifecycle tests before exposing new
+/// JS-visible methods on it.
 #[js_class(
     resource = StreamEncoder,
     proto = "EncodedStreamResourcePrototype",

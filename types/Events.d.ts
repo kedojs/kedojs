@@ -29,7 +29,7 @@ declare module "@kedo/events" {
      * @method stopImmediatePropagation - Prevents other listeners of the same event from being called
      * @method preventDefault - Cancels the event if it is cancelable
      */
-    class Event {
+    export class Event {
         constructor(type: string, eventInitDict?: EventInit);
         readonly type: string;
         readonly bubbles: boolean;
@@ -38,6 +38,7 @@ declare module "@kedo/events" {
         readonly eventPhase: number;
         readonly target: EventTarget | null;
         readonly currentTarget: EventTarget | null;
+        readonly timeStamp: number;
         stopPropagation(): void;
         stopImmediatePropagation(): void;
         preventDefault(): void;
@@ -57,13 +58,16 @@ declare module "@kedo/events" {
      * });
      * ```
      */
-    class EventTarget {
+    export class EventTarget {
+        static uncaughtListenerException: string;
+        /** @deprecated Use uncaughtListenerException. */
+        static uncaghtListernerException: string;
         addEventListener(type: string, listener: Listener): void;
         removeEventListener(type: string, listener: Listener): void;
         dispatchEvent(event: Event): boolean;
     }
 
-    type EventListener = (event: Event) => void;
+    export type EventListener = (event: Event) => void;
     /**
      * A class that implements the publish/subscribe pattern, allowing objects to subscribe to and emit events.
      * 
@@ -79,7 +83,7 @@ declare module "@kedo/events" {
      * emitter.emit('event', 'Hello World');
      * ```
      */
-    class EventEmitter {
+    export class EventEmitter {
         static errorMonitor: symbol;
         static errorEvent: string;
 

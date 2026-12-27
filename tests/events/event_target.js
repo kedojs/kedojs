@@ -7,6 +7,7 @@ function runTests() {
   testStopPropagationBetweenEventTargets();
   testStopImmediatePropagation();
   testPreventDefault();
+  testEventDispatchState();
   testErrorHandling();
   testUncaughtListenerExceptionNoHandler();
   testUncaughtListenerException();
@@ -112,6 +113,31 @@ function testPreventDefault() {
   defaultPrevented = !target.dispatchEvent(event);
 
   assert.ok(defaultPrevented, "Event default should have been prevented");
+}
+
+function testEventDispatchState() {
+  const target = new EventTarget();
+  const event = new Event("test");
+
+  assert.strictEqual(event.currentTarget, null);
+  assert.strictEqual(event.eventPhase, 0);
+  assert.ok(typeof event.timeStamp === "number", "Event should expose timeStamp");
+  assert.strictEqual(
+    EventTarget.uncaghtListernerException,
+    EventTarget.uncaughtListenerException,
+  );
+
+  target.addEventListener("test", (received) => {
+    assert.strictEqual(received.target, target);
+    assert.strictEqual(received.currentTarget, target);
+    assert.strictEqual(received.eventPhase, 2);
+  });
+
+  target.dispatchEvent(event);
+
+  assert.strictEqual(event.target, target);
+  assert.strictEqual(event.currentTarget, null);
+  assert.strictEqual(event.eventPhase, 0);
 }
 
 function testErrorHandling() {

@@ -19,7 +19,7 @@ const isHTTPWhitespace = (characterCode: number) => {
 
 // See https://fetch.spec.whatwg.org/#concept-header
 const isValidHTTPHeaderValue = (value: string) => {
-    if (value.length === 0) return false;
+    if (value.length === 0) return true;
 
     // Check for leading and trailing HTTP whitespace bytes
     if (
@@ -115,30 +115,33 @@ const appendToHeaderMap = (
     name: string,
     value: string,
 ) => {
+    const normalizedName = lowerCase(name);
     const normalizedValue = value.trim();
-    if (name === "set-cookie")
+
+    if (headersMap[_headersGuard] === "immutable")
+        throw new TypeError("Headers object is immutable");
+
+    if (!isValidHTTPToken(normalizedName))
+        throw new TypeError("Header name is invalid");
+
+    if (!isValidHTTPHeaderValue(normalizedValue))
+        throw new TypeError("Header value is invalid");
+
+    if (normalizedName === "set-cookie")
         return appendSetCookie(
             normalizedValue,
             headersMap[_setCookieValues],
             headersMap[_headersGuard],
         );
 
-    if (!isValidHTTPHeaderValue(normalizedValue))
-        throw new TypeError("Header value is invalid");
-
-    let headerIndex = findHeaderIndex(name, headersMap);
+    let headerIndex = findHeaderIndex(normalizedName, headersMap);
     if (headerIndex !== -1) {
         headersMap[_headerList][headerIndex][1] += ", " + normalizedValue;
         return;
     }
 
-    if (!isValidHTTPToken(name)) throw new TypeError("Header name is invalid");
-
-    if (headersMap[_headersGuard] === "immutable")
-        throw new TypeError("Headers object is immutable");
-
     Array.prototype.push.call(headersMap[_headerList], [
-        lowerCase(name),
+        normalizedName,
         normalizedValue,
     ]);
 };
@@ -164,14 +167,14 @@ class Headers {
     [_setCookieValues]: string[] = [];
     [_headersGuard]: HeadersGuard = "none"; // none, immutable, request, request-no-cors, response
 
-    constructor(init: HeadersInit) {
-        if (init) {
+    constructor(init?: HeadersInit | null) {
+        if (init !== undefined && init !== null) {
             fillHeadersMap(init, this);
         }
     }
 
     append(name: string, value: string) {
-        appendToHeaderMap(this, lowerCase(name), value);
+        appendToHeaderMap(this, name, value);
     }
 
     delete(name: string) {
@@ -222,7 +225,8 @@ class Headers {
         if (!isValidHTTPToken(name))
             throw new TypeError("Header name is invalid");
 
-        if (!isValidHTTPHeaderValue(value))
+        const normalizedValue = value.trim();
+        if (!isValidHTTPHeaderValue(normalizedValue))
             throw new TypeError("Header value is invalid");
 
         if (this[_headersGuard] === "immutable")
@@ -231,7 +235,7 @@ class Headers {
         if (name === "set-cookie") {
             this[_setCookieValues] = [];
             return appendSetCookie(
-                value,
+                normalizedValue,
                 this[_setCookieValues],
                 this[_headersGuard],
             );
@@ -239,8 +243,11 @@ class Headers {
 
         let headerIndex = findHeaderIndex(name, this);
         if (headerIndex !== -1) {
-            this[_headerList][headerIndex][1] = value;
+            this[_headerList][headerIndex][1] = normalizedValue;
+            return;
         }
+
+        Array.prototype.push.call(this[_headerList], [name, normalizedValue]);
     }
 
     forEach(callback: ForEachCallback, thisArg?: any) {
@@ -325,12 +332,17 @@ const emptyHeader = (headersMap: Headers) => {
 };
 
 const headerInnerList = (headersMap: Headers) => {
-    return headersMap[_headerList];
+    return [
+        ...headersMap[_headerList],
+        ...headersMap[_setCookieValues].map(
+            (value): [string, string] => ["set-cookie", value],
+        ),
+    ];
 };
 
 const headersFromInnerList = (innerList: [string, string][]) => {
-    const headers = new Headers(null as any);
-    headers[_headerList] = innerList;
+    const headers = new Headers(null);
+    fillHeadersMap(innerList, headers);
     headers[_headersGuard] = "none";
     return headers;
 };

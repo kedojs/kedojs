@@ -1,15 +1,11 @@
+const dataFile = "tests/filesystem/data.txt";
+const tempFile = (i) => `tests/filesystem/data-kedo-${i}.txt`;
+
 async function readFiles(i) {
-  const content = await Kedo.readFile(
-    "/Users/kcaicedo/Documents/Projects/kedojs/local/examples/fs/data.txt",
-  );
-  await Kedo.writeFile(
-    `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-kedo-${i}.txt`,
-    content,
-  );
-  await Kedo.remove(
-    `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-kedo-${i}.txt`,
-    false,
-  );
+  const output = tempFile(i);
+  const content = await Kedo.readFile(dataFile);
+  await Kedo.writeFile(output, content);
+  await Kedo.remove(output, false);
 }
 
 const promises = [];

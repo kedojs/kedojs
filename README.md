@@ -2,9 +2,25 @@
 
 ![KedoJS](./docs/logo-sm.jpg)
 
-Kedo is a fast Javascript runtime.
+Kedo is a JavaScript runtime powered by JavaScriptCore.
 
-Kedo is in an experimental stage, lacks elementary functionality at this stage, and is not ready for production, the API is not stable and may change as they are developing.
+KedoJS is being hardened toward the `0.5.0` production-grade milestone. The
+current tree is still experimental: APIs may change while the runtime migrates
+to the new local `rust-jsc` API, adds WPT-backed WHATWG compliance, and closes
+the safety and lifecycle blockers tracked in `../docs/kedo-master-plan.md`.
+
+Security defaults and known permission-model gaps are tracked in
+[`docs/SECURITY_DEFAULTS.md`](docs/SECURITY_DEFAULTS.md).
+The local release checklist is tracked in
+[`docs/RELEASE_HARDENING.md`](docs/RELEASE_HARDENING.md).
+API and conformance status is tracked in
+[`docs/API_STATUS.md`](docs/API_STATUS.md).
+Panic-boundary audit status is tracked in
+[`docs/PANIC_BOUNDARY_AUDIT.md`](docs/PANIC_BOUNDARY_AUDIT.md).
+Inspector/debugger scope is tracked in
+[`docs/INSPECTOR_SCOPE.md`](docs/INSPECTOR_SCOPE.md).
+Runtime ownership and async lifecycle contracts are tracked in
+[`docs/RUNTIME_ARCHITECTURE.md`](docs/RUNTIME_ARCHITECTURE.md).
 
 ## Installation
 
@@ -37,9 +53,9 @@ setTimeout(() => {
 kedo run myscript.js
 ```
 
-## TODO
+## Roadmap
 
-Roadmap to v0.1.0
+Roadmap to v0.5.0
 
 - [ ] File System
   - [x] readFile

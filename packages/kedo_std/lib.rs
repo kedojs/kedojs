@@ -7,6 +7,7 @@ mod utils;
 // timer queue
 pub use timer_queue::TimerQueue;
 pub use timer_queue::TimerType;
+pub use utils::TryClone;
 
 // channels
 pub use buffer_channel::BoundedBufferChannel;
@@ -15,6 +16,7 @@ pub use buffer_channel::BoundedBufferChannelWriter;
 pub use buffer_channel::BufferChannel;
 pub use buffer_channel::BufferChannelReader;
 pub use buffer_channel::BufferChannelWriter;
+pub use buffer_channel::StreamCompletion;
 pub use buffer_channel::StreamError;
 pub use buffer_channel::UnboundedBufferChannel;
 pub use buffer_channel::UnboundedBufferChannelReader;

@@ -1,29 +1,39 @@
 use crate::http::response::FetchResponseExt;
 use crate::stream_codec::op_read_decoded_stream;
 use crate::{http::request::HttpRequestExt, signals::InternalSignal};
-use kedo_core::{define_exports, downcast_state, enqueue_job, native_job};
+use kedo_core::{define_exports, enqueue_job, native_job, try_state};
 use kedo_macros::js_class;
 use kedo_std::{FetchClient, FetchError, HttpRequest};
 use kedo_utils::{downcast_ref, downcast_ref_mut, js_error, js_undefined};
-use rust_jsc::{callback, JSContext, JSError, JSObject, JSResult, JSValue};
+use rust_jsc::{
+    callback, CallbackContext, JSContext, JSError, JSFunction, JSObject, JSResult,
+    JSValue, ProtectedObject,
+};
 
+/// JavaScript-visible fetch client resource.
+///
+/// The private data is a native `FetchClient`. `op_internal_fetch` borrows the
+/// client synchronously, schedules the network request as Rust async work, and
+/// calls JavaScript only from the returned `NativeJob` on the JS thread.
 #[js_class(
     resource = FetchClient,
 )]
 pub struct FetchClientResource {}
 
 #[callback]
-fn op_new_fetch_client(ctx: JSContext, _: JSObject, _: JSObject) -> JSResult<JSValue> {
-    let fetch_client = FetchClient::new();
-    let binding = downcast_state(&ctx);
-    let class = binding
-        .classes()
-        .get::<FetchClientResource>()
-        .expect("FetchClient class not found");
+fn op_new_fetch_client(ctx: CallbackContext) -> JSResult<JSObject> {
+    let fetch_client = match FetchClient::new() {
+        Ok(fetch_client) => fetch_client,
+        Err(error) => return Err(js_error!(&ctx, format!("{error}"))),
+    };
+    let binding = try_state(&ctx)?;
+    let class = match binding.classes().get::<FetchClientResource>() {
+        Some(class) => class,
+        None => return Err(JSError::new_typ(&ctx, "FetchClient class not found")?),
+    };
 
     let object = class.object(&ctx, Some(fetch_client));
-    object.protect();
-    Ok(object.into())
+    Ok(object)
 }
 
 /// [Op:InternalFetch]
@@ -35,28 +45,25 @@ fn op_new_fetch_client(ctx: JSContext, _: JSObject, _: JSObject) -> JSResult<JSV
 /// e.g. op_internal_fetch(client, request, callback)
 #[callback]
 fn op_internal_fetch(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
+    ctx: CallbackContext,
     client: JSObject,
     request_arg: JSValue,
-    callback: JSObject,
-) -> JSResult<JSValue> {
-    callback.protect();
+    callback: JSFunction,
+) -> JSResult<()> {
+    let callback = ProtectedObject::new(callback.into());
     let request = HttpRequest::from_value(&request_arg, &ctx)?;
     let signal = request_arg.as_object()?.get_property("signal")?;
     let mut internal_signal = None;
     if !signal.is_undefined() && signal.is_object() {
         let signal = signal.as_object()?;
-        // SAFETY: get_signal() requires &mut self; we have exclusive access.
-        let oneshot_signal = unsafe { downcast_ref_mut::<InternalSignal>(&signal) }
-            .map(|signal| signal.get_signal());
+        let oneshot_signal = downcast_ref_mut::<InternalSignal>(&signal)
+            .map(|mut signal| signal.get_signal());
         if let Some(signal) = oneshot_signal {
             internal_signal = signal;
         }
     }
 
-    let state = downcast_state(&ctx);
+    let state = try_state(&ctx)?;
     let client = downcast_ref::<FetchClient>(&client);
     let client = match client {
         Some(client) => client,
@@ -88,7 +95,7 @@ fn op_internal_fetch(
                     let response_value: JSResult<JSValue> = res.to_value(ctx);
                     match response_value {
                         Ok(value) => {
-                            callback.call(None, &[js_undefined!(&ctx), value.into()])?;
+                            callback.call(None, &[js_undefined!(&ctx), value])?;
                         }
                         Err(err) => {
                             let err_value = js_error!(ctx, format!("{}", err));
@@ -102,14 +109,14 @@ fn op_internal_fetch(
                 }
             }
 
-            callback.unprotect();
             Ok(())
         })
     });
 
-    Ok(js_undefined!(&ctx))
+    Ok(())
 }
 
+/// Native module source for fetch operations.
 pub struct FetchModule {}
 
 define_exports!(

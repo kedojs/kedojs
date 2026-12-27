@@ -4,14 +4,11 @@ mod module_scanner;
 use bundler::BundleArgs;
 use clap::{Parser, Subcommand};
 use module_manager::ModuleManager;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "Kedo")]
-#[command(
-    version = "0.0.1",
-    about = "kedo_js",
-    long_about = "Kedo standard library"
-)]
+#[command(version, about = "kedo_js", long_about = "Kedo standard library")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -39,7 +36,10 @@ fn main() {
     let cli = Cli::parse();
     let std_path = "kedo_js/@std";
     let mut manager = ModuleManager::new(std_path);
-    manager.scan().expect("Failed to scan modules");
+    if let Err(error) = manager.scan() {
+        eprintln!("Failed to scan modules under {std_path}: {error}");
+        std::process::exit(1);
+    }
 
     manager.add_external_module("@kedo:op/web".to_string());
     manager.add_external_module("@kedo:op/fs".to_string());
@@ -61,12 +61,15 @@ fn main() {
 
             for entry in &entries {
                 let entry_path = format!("{}/{}", std_path, entry);
-                let output_path =
-                    format!("{}/{}.js", output, entry.split('.').next().unwrap());
+                let output_file = entry
+                    .rsplit_once('.')
+                    .map(|(stem, _)| format!("{stem}.js"))
+                    .unwrap_or_else(|| format!("{entry}.js"));
+                let output_path = PathBuf::from(output).join(output_file);
                 let args = BundleArgs {
                     external_modules: external_modules.clone(),
                     entries: vec![(entry_path.clone(), entry_path.clone().into())],
-                    outputs: vec![output_path.into()],
+                    outputs: vec![output_path],
                     minify: *minify,
                 };
 
@@ -80,7 +83,8 @@ fn main() {
                         );
                     }
                     Err(e) => {
-                        panic!("Failed to bundle: {:?}", e);
+                        eprintln!("Failed to bundle {entry_path}: {e:?}");
+                        std::process::exit(1);
                     }
                 }
             }

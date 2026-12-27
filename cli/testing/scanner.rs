@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use rayon::prelude::*;
 use regex::Regex;
 use std::ffi::OsStr;
@@ -106,7 +108,12 @@ impl FileEntry {
                 ));
             }
         }
-        Ok(self.content.as_ref().unwrap())
+        self.content.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file content was not loaded after a successful read",
+            )
+        })
     }
 
     /// Get the file content as lines
@@ -251,7 +258,7 @@ impl Pattern {
             Pattern::Glob(pattern) => entry.matches_glob(pattern),
             Pattern::Regex(pattern) => {
                 if let Ok(regex) = Regex::new(pattern) {
-                    regex.is_match(&entry.name())
+                    regex.is_match(entry.name())
                 } else {
                     false
                 }
@@ -629,7 +636,6 @@ mod tests {
         File::create(test_dir.join("component_test.js")).unwrap();
         File::create(test_dir.join("utils.test.ts")).unwrap();
         File::create(temp_dir.path().join("main.rs")).unwrap();
-        assert!(true);
     }
 
     #[test]

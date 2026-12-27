@@ -34,6 +34,7 @@ warn() { echo -e "${YELLOW}[profile]${NC} $*"; }
 err()  { echo -e "${RED}[profile]${NC} $*" >&2; }
 
 usage() {
+    local exit_code="${1:-1}"
     echo "Usage: $0 <tool> <script>"
     echo ""
     echo "Tools:"
@@ -49,7 +50,7 @@ usage() {
     echo "  $0 samply ./tests/web/fetch.js"
     echo "  $0 dhat ./tests/performance/console.js"
     echo "  $0 counters ./tests/web/fetch.js"
-    exit 1
+    exit "$exit_code"
 }
 
 ensure_release() {
@@ -61,6 +62,12 @@ ensure_release() {
 
 TOOL="${1:-}"
 SCRIPT="${2:-}"
+
+case "$TOOL" in
+    -h | --help | help)
+        usage 0
+        ;;
+esac
 
 if [[ -z "$TOOL" || -z "$SCRIPT" ]]; then
     usage

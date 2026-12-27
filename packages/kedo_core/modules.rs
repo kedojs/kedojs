@@ -1,9 +1,11 @@
-use crate::state::downcast_state;
+use crate::state::try_state;
 use rust_jsc::{
-    module_evaluate, module_fetch, module_import_meta, module_resolve, JSContext,
-    JSModuleLoader, JSObject, JSStringProctected, JSValue,
+    module_fetcher, module_import_meta_provider, module_resolver, JSContext, JSObject,
+    JSResult, ModuleImportType, ModuleLoadError, ModuleLoader as JsModuleLoader,
+    ModuleLoaderBuilder, ModuleSource as JsModuleSource,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 #[macro_export]
 macro_rules! define_exports {
@@ -47,6 +49,25 @@ pub enum ModuleError {
     Other(String),
 }
 
+impl ModuleError {
+    fn message(&self) -> String {
+        match self {
+            Self::NotFound(module_id) => format!("module not found: {module_id}"),
+            Self::LoadError(module_id) => format!("failed to load module: {module_id}"),
+            Self::InvalidModule(module_id) => format!("invalid module: {module_id}"),
+            Self::Other(message) => message.clone(),
+        }
+    }
+}
+
+impl fmt::Display for ModuleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for ModuleError {}
+
 // Unified Module Source trait
 pub trait ModuleLoader {
     /// Returns true if this source can handle the given module ID
@@ -63,7 +84,7 @@ pub trait ModuleLoader {
 pub trait ModuleSource {
     /// Returns the value of the module
     /// This is used to evaluate the module content
-    fn evaluate(&self, ctx: &JSContext, module_id: &str) -> JSObject;
+    fn evaluate(&self, ctx: &JSContext, module_id: &str) -> JSResult<JSObject>;
     /// Returns the value of the module
     fn name(&self) -> &str;
 }
@@ -71,36 +92,40 @@ pub trait ModuleSource {
 pub struct CoreModuleLoader {
     loaders: Vec<Box<dyn ModuleLoader>>,
     sources: HashMap<String, Box<dyn ModuleSource>>,
+    registered_sources: HashSet<String>,
     fs_loader: Option<Box<dyn ModuleLoader>>,
     import_meta: Option<ModuleImportMetaFn>,
-    module_loader: JSModuleLoader,
+    module_loader: JsModuleLoader,
+    builtin_file_system_loader_disabled: bool,
 }
 
-impl CoreModuleLoader {
-    pub fn default() -> Self {
-        let module_loader = JSModuleLoader {
-            disableBuiltinFileSystemLoader: false,
-            moduleLoaderResolve: Some(Self::resolve),
-            moduleLoaderEvaluate: Some(Self::evaluate_virtual),
-            moduleLoaderFetch: Some(Self::module_loader_fetch),
-            moduleLoaderCreateImportMetaProperties: Some(Self::import_meta_properties),
-        };
+impl Default for CoreModuleLoader {
+    fn default() -> Self {
+        let module_loader = ModuleLoaderBuilder::new()
+            .resolve(Some(Self::resolve))
+            .fetch_source(Some(Self::module_loader_fetch))
+            .import_meta(Some(Self::import_meta_properties))
+            .build();
 
         Self {
             loaders: Vec::new(),
             sources: HashMap::new(),
+            registered_sources: HashSet::new(),
             fs_loader: None,
             import_meta: None,
             module_loader,
+            builtin_file_system_loader_disabled: false,
         }
     }
+}
 
+impl CoreModuleLoader {
     pub fn disable_builtin_fs_loader(&mut self) {
-        self.module_loader.disableBuiltinFileSystemLoader = true;
+        self.builtin_file_system_loader_disabled = true;
     }
 
     pub fn enable_builtin_fs_loader(&mut self) {
-        self.module_loader.disableBuiltinFileSystemLoader = false;
+        self.builtin_file_system_loader_disabled = false;
     }
 
     pub fn set_import_meta(&mut self, import_meta: ModuleImportMetaFn) {
@@ -109,30 +134,25 @@ impl CoreModuleLoader {
 
     pub fn set_file_system_loader(&mut self, loader: impl ModuleLoader + 'static) {
         self.fs_loader = Some(Box::new(loader));
-        self.module_loader.disableBuiltinFileSystemLoader = true;
+        self.builtin_file_system_loader_disabled = true;
     }
 
-    pub fn init(&self, ctx: &JSContext) {
-        let synthenic_keys: Vec<JSStringProctected> =
-            self.sources.keys().map(|k| k.as_str().into()).collect();
-
-        ctx.set_virtual_module_keys(synthenic_keys.as_slice());
-        ctx.set_module_loader(self.module_loader.clone());
+    pub fn init(&mut self, ctx: &JSContext) -> JSResult<()> {
+        self.register_synthetic_sources(ctx)?;
+        ctx.set_module_loader(self.module_loader);
+        Ok(())
     }
 
-    pub fn reinit(&self, ctx: &JSContext) {
-        let synthenic_keys: Vec<JSStringProctected> =
-            self.sources.keys().map(|k| k.as_str().into()).collect();
-
-        ctx.set_virtual_module_keys(synthenic_keys.as_slice());
-        ctx.set_module_loader(self.module_loader.clone());
+    pub fn reinit(&mut self, ctx: &JSContext) -> JSResult<()> {
+        self.register_synthetic_sources(ctx)?;
+        ctx.set_module_loader(self.module_loader);
+        Ok(())
     }
 
-    pub fn reload_module_keys(&self, ctx: &JSContext) {
-        let synthetic_keys: Vec<JSStringProctected> =
-            self.sources.keys().map(|k| k.as_str().into()).collect();
-
-        ctx.set_virtual_module_keys(synthetic_keys.as_slice());
+    pub fn reload_module_keys(&mut self, ctx: &JSContext) -> JSResult<()> {
+        self.register_synthetic_sources(ctx)?;
+        ctx.set_module_loader(self.module_loader);
+        Ok(())
     }
 
     pub fn add_loader(&mut self, loader: impl ModuleLoader + 'static) {
@@ -144,96 +164,177 @@ impl CoreModuleLoader {
             .insert(source.name().to_string(), Box::new(source));
     }
 
-    #[module_resolve]
+    fn register_synthetic_sources(&mut self, ctx: &JSContext) -> JSResult<()> {
+        for (module_id, source) in self.sources.iter() {
+            if self.registered_sources.contains(module_id) {
+                continue;
+            }
+
+            let exports = source.evaluate(ctx, module_id)?;
+            let mut names = Vec::new();
+            let mut values = Vec::new();
+
+            for name in exports.get_property_names() {
+                let name = name.to_string();
+                let value = exports.get_property(name.as_str())?;
+                names.push(name);
+                values.push(value);
+            }
+
+            if !names.iter().any(|name| name == "default") {
+                names.push("default".to_string());
+                values.push(exports.clone().into());
+            }
+
+            let export_refs: Vec<_> = names
+                .iter()
+                .zip(values.iter())
+                .map(|(name, value)| (name.as_str(), value))
+                .collect();
+            ctx.create_synthetic_module(module_id, export_refs.as_slice())?;
+            self.registered_sources.insert(module_id.clone());
+        }
+
+        Ok(())
+    }
+
+    fn module_load_error(
+        module_id: impl Into<String>,
+        referrer: Option<String>,
+        message: impl Into<String>,
+    ) -> ModuleLoadError {
+        match referrer {
+            Some(referrer) => {
+                ModuleLoadError::with_referrer(module_id, referrer, message)
+            }
+            None => ModuleLoadError::new(module_id, message),
+        }
+    }
+
+    fn loader_error(
+        module_id: &str,
+        referrer: Option<String>,
+        error: ModuleError,
+    ) -> ModuleLoadError {
+        Self::module_load_error(module_id.to_string(), referrer, error.message())
+    }
+
+    fn source_for_import_type(
+        module_id: String,
+        source: String,
+        import_type: ModuleImportType,
+    ) -> Result<JsModuleSource, ModuleLoadError> {
+        match import_type {
+            ModuleImportType::Unknown | ModuleImportType::JavaScript => {
+                Ok(JsModuleSource::JavaScript(source))
+            }
+            ModuleImportType::Json => Ok(JsModuleSource::Json(source)),
+            ModuleImportType::WebAssembly => Err(ModuleLoadError::new(
+                module_id,
+                "WebAssembly module sources are not supported by this KedoJS loader",
+            )),
+        }
+    }
+
+    #[module_resolver]
     fn resolve(
         ctx: JSContext,
-        module_name: JSValue,
-        _referrer: JSValue,
-        _script_fetcher: JSValue,
-    ) -> JSStringProctected {
-        let state = downcast_state(&ctx);
+        module_id: String,
+        referrer: Option<String>,
+    ) -> Result<Option<String>, ModuleLoadError> {
+        let state = try_state(&ctx).map_err(|_| {
+            CoreModuleLoader::module_load_error(
+                module_id.clone(),
+                referrer.clone(),
+                "KedoJS runtime state is unavailable",
+            )
+        })?;
         let module_loader = state.module_loader().borrow();
-        let module_id = module_name
-            .as_string()
-            .expect("Module name must be a string")
-            .to_string();
 
-        if let Some(_) = module_loader.sources.get(&module_id) {
-            return module_id.into();
+        if module_loader.sources.contains_key(&module_id) {
+            return Ok(Some(module_id));
         }
 
         for loader in module_loader.loaders.iter() {
             if loader.can_handle(&module_id) {
-                return loader.resolve(&module_id).unwrap().into();
+                return loader.resolve(&module_id).map(Some).map_err(|error| {
+                    CoreModuleLoader::loader_error(&module_id, referrer, error)
+                });
             }
         }
 
-        if module_loader.module_loader.disableBuiltinFileSystemLoader {
+        if module_loader.builtin_file_system_loader_disabled {
             if let Some(fs_loader) = &module_loader.fs_loader {
-                return fs_loader.resolve(&module_id).unwrap().into();
+                return fs_loader.resolve(&module_id).map(Some).map_err(|error| {
+                    CoreModuleLoader::loader_error(&module_id, referrer, error)
+                });
             }
         }
 
-        unreachable!("Invalid Module: {:?}", module_id);
+        Err(CoreModuleLoader::module_load_error(
+            module_id,
+            referrer,
+            "module was not registered with the KedoJS loader",
+        ))
     }
 
-    #[module_evaluate]
-    fn evaluate_virtual(ctx: JSContext, module_name: JSValue) -> JSValue {
-        let binding = downcast_state(&ctx);
-        let loader = binding.module_loader().borrow();
-        let module_id = module_name
-            .as_string()
-            .expect("Module name must be a string")
-            .to_string();
-
-        if let Some(source) = loader.sources.get(&module_id) {
-            return source.evaluate(&ctx, &module_id).into();
-        }
-
-        unreachable!("Module: {:?} not found", module_id);
-    }
-
-    #[module_fetch]
+    #[module_fetcher]
     fn module_loader_fetch(
         ctx: JSContext,
-        module_name: JSValue,
-        _attributes_value: JSValue,
-        _script_fetcher: JSValue,
-    ) -> JSStringProctected {
-        let binding = downcast_state(&ctx);
+        module_id: String,
+        import_type: ModuleImportType,
+    ) -> Result<Option<JsModuleSource>, ModuleLoadError> {
+        let binding = try_state(&ctx).map_err(|_| {
+            ModuleLoadError::new(module_id.clone(), "KedoJS runtime state is unavailable")
+        })?;
         let loader = binding.module_loader().borrow();
-        let module_id = module_name
-            .as_string()
-            .expect("Module name must be a string")
-            .to_string();
+
+        if loader.sources.contains_key(&module_id) {
+            return Ok(None);
+        }
 
         for loader in loader.loaders.iter() {
             if loader.can_handle(&module_id) {
-                return loader.load(&module_id).unwrap().into();
+                let source = loader.load(&module_id).map_err(|error| {
+                    CoreModuleLoader::loader_error(&module_id, None, error)
+                })?;
+                return CoreModuleLoader::source_for_import_type(
+                    module_id,
+                    source,
+                    import_type,
+                )
+                .map(Some);
             }
         }
 
-        if loader.module_loader.disableBuiltinFileSystemLoader {
+        if loader.builtin_file_system_loader_disabled {
             if let Some(fs_loader) = &loader.fs_loader {
-                return fs_loader.load(&module_id).unwrap().into();
+                let source = fs_loader.load(&module_id).map_err(|error| {
+                    CoreModuleLoader::loader_error(&module_id, None, error)
+                })?;
+                return CoreModuleLoader::source_for_import_type(
+                    module_id,
+                    source,
+                    import_type,
+                )
+                .map(Some);
             }
         }
 
-        unreachable!("No module found for: {:?}", module_id);
+        Err(ModuleLoadError::new(
+            module_id,
+            "module source was not registered with the KedoJS loader",
+        ))
     }
 
-    #[module_import_meta]
-    fn import_meta_properties(
-        ctx: JSContext,
-        key: JSValue,
-        _script_fetcher: JSValue,
-    ) -> JSObject {
-        let binding = downcast_state(&ctx);
+    #[module_import_meta_provider]
+    fn import_meta_properties(ctx: JSContext, key: String) -> JSResult<Option<JSObject>> {
+        let binding = try_state(&ctx)?;
         let loader = binding.module_loader().borrow();
         if let Some(import_meta) = &loader.import_meta {
-            import_meta(&key.as_string().unwrap().to_string())
+            Ok(Some(import_meta(&key)))
         } else {
-            JSObject::new(&ctx)
+            Ok(Some(JSObject::new(&ctx)))
         }
     }
 }
@@ -252,17 +353,13 @@ mod tests {
     pub struct KedoSyn;
 
     impl ModuleSource for KedoSyn {
-        fn evaluate(&self, ctx: &JSContext, name: &str) -> JSObject {
-            let default = JSObject::new(ctx);
+        fn evaluate(&self, ctx: &JSContext, name: &str) -> JSResult<JSObject> {
             let exports = JSObject::new(ctx);
             exports
                 .set_property("name", &JSValue::string(ctx, name), Default::default())
                 .unwrap();
 
-            default
-                .set_property("default", &exports, Default::default())
-                .unwrap();
-            default
+            Ok(exports)
         }
 
         fn name(&self) -> &str {
@@ -298,10 +395,7 @@ mod tests {
         let class_table = ClassTable::new();
         let proto_table = ProtoTable::new();
 
-        let state =
-            CoreState::new(job_queue, timer_queue, class_table, proto_table, loader);
-
-        state
+        CoreState::new(job_queue, timer_queue, class_table, proto_table, loader)
     }
 
     #[test]
@@ -319,7 +413,7 @@ mod tests {
         loader.add_source(syn_module);
 
         let ctx = JSContext::new();
-        loader.init(&ctx);
+        loader.init(&ctx).unwrap();
 
         let state = new_context_state(loader);
         ctx.set_shared_data(state);
@@ -342,6 +436,19 @@ mod tests {
         let name = obj.get_property("name").unwrap();
         assert!(name.is_string());
         assert_eq!(name.as_string().unwrap(), "@kedo/syn");
+
+        let result = ctx.evaluate_script(
+            r"
+            globalThis['@kedo/syn:name']
+        ",
+            None,
+        );
+
+        assert!(result.is_ok());
+
+        let result = result.unwrap();
+        assert!(result.is_string());
+        assert_eq!(result.as_string().unwrap(), "@kedo/syn");
     }
 
     #[test]
@@ -354,16 +461,16 @@ mod tests {
 
         impl ModuleLoader for KedoTestLoader {
             fn load(&self, _name: &str) -> Result<String, ModuleError> {
-                return Ok(r#"
+                Ok(r#"
                     export const name = 'Kedo';
-                    export const version = '0.1.0';
+                    export const version = '0.5.0';
 
                     export default {
                         name,
                         version,
                     };
                 "#
-                .to_string());
+                .to_string())
             }
 
             fn can_handle(&self, module_id: &str) -> bool {
@@ -382,7 +489,7 @@ mod tests {
 
         impl ModuleLoader for MockLoader {
             fn load(&self, _name: &str) -> Result<String, ModuleError> {
-                return Ok(r#"
+                Ok(r#"
                     export const name = 'Mock';
                     export const version = '1.0.0';
 
@@ -391,7 +498,7 @@ mod tests {
                         version,
                     };
                 "#
-                .to_string());
+                .to_string())
             }
 
             fn can_handle(&self, module_id: &str) -> bool {
@@ -407,7 +514,7 @@ mod tests {
         loader.add_loader(mock_loader);
 
         let ctx = JSContext::new();
-        loader.init(&ctx);
+        loader.init(&ctx).unwrap();
 
         let state = new_context_state(loader);
         ctx.set_shared_data(state);
@@ -488,7 +595,7 @@ mod tests {
         loader.add_loader(file_system_loader);
 
         let ctx = JSContext::new();
-        loader.init(&ctx);
+        loader.init(&ctx).unwrap();
 
         let state = new_context_state(loader);
         ctx.set_shared_data(state);

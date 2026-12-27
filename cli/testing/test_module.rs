@@ -1,7 +1,10 @@
-use crate::testing::common::{SuiteResult, TestError, TestResult, TestStatus, TestSummary};
+use crate::testing::common::{
+    SuiteResult, TestError, TestResult, TestStatus, TestSummary,
+};
 use kedo_runtime::ModuleSource;
 use rust_jsc::{
-    callback, JSArray, JSContext, JSFunction, JSObject, JSResult, JSValue, PropertyDescriptor,
+    callback, CallbackContext, JSArray, JSContext, JSFunction, JSObject, JSResult,
+    PropertyDescriptor,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,8 +16,8 @@ use std::rc::Rc;
 // exposing ops, and the static callback writes to it.
 
 thread_local! {
-    static TEST_SINK: RefCell<Option<Rc<RefCell<TestCompletionSink>>>> = RefCell::new(None);
-    static TEST_FILE: RefCell<String> = RefCell::new(String::new());
+    static TEST_SINK: RefCell<Option<Rc<RefCell<TestCompletionSink>>>> = const { RefCell::new(None) };
+    static TEST_FILE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// Shared state between the Rust runner and the JS op callback.
@@ -41,7 +44,7 @@ impl TestRunnerModule {
 }
 
 impl ModuleSource for TestRunnerModule {
-    fn evaluate(&self, ctx: &JSContext, _name: &str) -> JSObject {
+    fn evaluate(&self, ctx: &JSContext, _name: &str) -> JSResult<JSObject> {
         // Store the sink and file in thread-locals so the static callback can access them
         TEST_SINK.with(|s| {
             *s.borrow_mut() = Some(self.sink.clone());
@@ -52,21 +55,16 @@ impl ModuleSource for TestRunnerModule {
 
         let exports = JSObject::new(ctx);
 
-        let complete_fn = JSFunction::callback(
-            ctx,
-            Some("__kedoTestComplete"),
-            Some(op_test_complete),
-        );
+        let complete_fn =
+            JSFunction::callback(ctx, Some("__kedoTestComplete"), Some(op_test_complete));
 
-        exports
-            .set_property(
-                "__kedoTestComplete",
-                &complete_fn,
-                PropertyDescriptor::default(),
-            )
-            .expect("Failed to set __kedoTestComplete");
+        exports.set_property(
+            "__kedoTestComplete",
+            &complete_fn,
+            PropertyDescriptor::default(),
+        )?;
 
-        exports
+        Ok(exports)
     }
 
     fn name(&self) -> &str {
@@ -77,13 +75,7 @@ impl ModuleSource for TestRunnerModule {
 /// Static callback invoked from JS when test execution finishes.
 /// Reads the suite result, builds a TestSummary, and stores it in the thread-local sink.
 #[callback]
-fn op_test_complete(
-    ctx: JSContext,
-    _function: JSObject,
-    _this: JSObject,
-    result_value: JSValue,
-) -> JSResult<JSValue> {
-    let result_obj = result_value.as_object()?;
+fn op_test_complete(ctx: CallbackContext, result_obj: JSObject) -> JSResult<()> {
     let suite_result = parse_suite_result(&result_obj, &ctx)?;
     let duration = result_obj
         .get_property("duration")
@@ -99,7 +91,7 @@ fn op_test_complete(
         }
     });
 
-    Ok(JSValue::undefined(&ctx))
+    Ok(())
 }
 
 /// Parse a JS object representing suite results into a Rust SuiteResult
@@ -144,7 +136,11 @@ fn parse_suite_result(object: &JSObject, ctx: &JSContext) -> JSResult<SuiteResul
         }
     }
 
-    Ok(SuiteResult { name, tests, suites })
+    Ok(SuiteResult {
+        name,
+        tests,
+        suites,
+    })
 }
 
 /// Parse a JS object representing a single test result
@@ -155,10 +151,7 @@ fn parse_test_result(object: &JSObject, _ctx: &JSContext) -> JSResult<TestResult
         .map(|s| s.to_string())
         .unwrap_or_default();
 
-    let status_num = object
-        .get_property("status")?
-        .as_number()
-        .unwrap_or(1.0) as u32;
+    let status_num = object.get_property("status")?.as_number().unwrap_or(1.0) as u32;
 
     let status = match status_num {
         0 => TestStatus::Passed,
@@ -168,10 +161,7 @@ fn parse_test_result(object: &JSObject, _ctx: &JSContext) -> JSResult<TestResult
         _ => TestStatus::Failed,
     };
 
-    let duration = object
-        .get_property("duration")?
-        .as_number()
-        .unwrap_or(0.0) as u64;
+    let duration = object.get_property("duration")?.as_number().unwrap_or(0.0) as u64;
 
     // Parse error if present
     let error = if let Ok(error_val) = object.get_property("error") {

@@ -11,8 +11,16 @@ use std::{
 use futures::{stream::FuturesUnordered, StreamExt as _};
 use rust_jsc::JSError;
 
+/// Result type used by native jobs that run on the JavaScript thread.
 pub type JsResult<T> = Result<T, JSError>;
 
+type NativeJobFn = dyn FnOnce(&rust_jsc::JSContext) -> JsResult<()>;
+
+/// Builds a `NativeJob`, attaching a debug tag in debug builds.
+///
+/// The closure runs later on the JavaScript thread and receives the active
+/// `JSContext`. It must return errors as `JSError` values instead of panicking
+/// across JavaScriptCore.
 #[macro_export]
 macro_rules! native_job {
     ($tag:expr, $closure:expr) => {{
@@ -23,8 +31,13 @@ macro_rules! native_job {
     }};
 }
 
+/// A one-shot completion that mutates JavaScript-visible state.
+///
+/// `NativeJob` is intentionally not `Send`: it stores a closure that receives a
+/// borrowed `rust_jsc::JSContext` and must be executed by the runtime event loop
+/// on the JavaScript thread.
 pub struct NativeJob {
-    f: Box<dyn FnOnce(&rust_jsc::JSContext) -> JsResult<()>>,
+    f: Box<NativeJobFn>,
     // add attribute to job name for debugging only
     #[cfg(debug_assertions)]
     tag: String,
@@ -41,7 +54,12 @@ impl Debug for NativeJob {
 }
 
 impl NativeJob {
-    /// Creates a new `NativeJob` from a closure.
+    /// Creates a new native job from a JS-thread closure.
+    ///
+    /// # Errors
+    ///
+    /// The closure should return a `JSError` for JavaScript-visible failures.
+    /// Job execution code must not panic across JavaScriptCore callbacks.
     pub fn new<F>(f: F) -> Self
     where
         F: FnOnce(&rust_jsc::JSContext) -> JsResult<()> + 'static,
@@ -54,22 +72,27 @@ impl NativeJob {
     }
 
     #[cfg(debug_assertions)]
+    /// Assigns a debug-only tag to this job.
     pub fn set_tag(mut self, name: &str) -> Self {
         self.tag = name.to_string();
         self
     }
 
-    /// Calls the native job with the specified [`Context`].
+    /// Calls the native job with the active JavaScriptCore context.
     ///
-    /// # Note
+    /// # Errors
     ///
-    /// If the native job has an execution realm defined, this sets the running execution
-    /// context to the realm's before calling the inner closure, and resets it after execution.
+    /// Returns the `JSError` produced by the job closure. Callers should report
+    /// or propagate the error without panicking.
     pub fn call(self, context: &rust_jsc::JSContext) -> JsResult<()> {
         (self.f)(context)
     }
 }
 
+/// A future that resolves into a JavaScript-thread native job.
+///
+/// The future may perform async Rust work, but it must not touch JavaScriptCore
+/// handles while it is polled.
 pub type FutureJob = Pin<Box<dyn Future<Output = NativeJob> + 'static>>;
 
 /// A queue of `ECMAscript` [Jobs].
@@ -85,13 +108,17 @@ pub trait JobQueue {
     /// # Requirements
     ///
     /// Per the [spec]:
-    /// > An implementation of `HostEnqueuePromiseJob` must conform to the requirements in [9.5][Jobs] as well as the
-    ///   following:
-    /// > - If `realm` is not null, each time `job` is invoked the implementation must perform implementation-defined steps
-    ///     such that execution is prepared to evaluate ECMAScript code at the time of job's invocation.
-    /// > - Let `scriptOrModule` be `GetActiveScriptOrModule()` at the time `HostEnqueuePromiseJob` is invoked. If realm
-    ///     is not null, each time job is invoked the implementation must perform implementation-defined steps such that
-    ///     `scriptOrModule` is the active script or module at the time of job's invocation.
+    /// > An implementation of `HostEnqueuePromiseJob` must conform to the
+    /// > requirements in [9.5][Jobs] as well as the following:
+    /// > - If `realm` is not null, each time `job` is invoked the
+    /// >   implementation must perform implementation-defined steps such that
+    /// >   execution is prepared to evaluate ECMAScript code at the time of
+    /// >   job's invocation.
+    /// > - Let `scriptOrModule` be `GetActiveScriptOrModule()` at the time
+    /// >   `HostEnqueuePromiseJob` is invoked. If realm is not null, each time
+    /// >   job is invoked the implementation must perform implementation-defined
+    /// >   steps such that `scriptOrModule` is the active script or module at
+    /// >   the time of job's invocation.
     /// > - Jobs must run in the same order as the `HostEnqueuePromiseJob` invocations that scheduled them.
     ///
     /// the implementer must only guarantee that jobs are run in the same order as they're enqueued.
@@ -105,7 +132,13 @@ pub trait JobQueue {
     /// Running a job could enqueue more jobs in the queue. The implementor of the trait
     /// determines if the method should loop until there are no more queued jobs or if
     /// it should only run one iteration of the queue.
-    fn run_jobs(&self, context: &rust_jsc::JSContext);
+    ///
+    /// # Errors
+    ///
+    /// Returns the first `JSError` produced by a queued native job. Callers
+    /// must surface that error as an event-loop failure, uncaught exception, or
+    /// promise rejection instead of continuing silently.
+    fn run_jobs(&self, context: &rust_jsc::JSContext) -> JsResult<()>;
 
     /// Enqueues a new [`Future`] job on the job queue.
     ///
@@ -115,7 +148,13 @@ pub trait JobQueue {
     /// or `catch` handlers, even if `future` was already completed.
     fn enqueue_future_job(&self, future: FutureJob);
 
+    /// Returns the number of queued native jobs.
     fn len(&self) -> usize;
+
+    /// Returns whether the queue has no queued native jobs.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// A simple FIFO job queue that bails on the first error.
@@ -123,7 +162,7 @@ pub trait JobQueue {
 /// This is the default job queue for the [`Context`], but it is mostly pretty limited for
 /// custom event queues.
 ///
-/// To disable running promise jobs on the engine, see [`IdleJobQueue`].
+/// KedoJS currently uses `AsyncJobQueue` for runtime integration.
 #[derive(Default)]
 pub struct SimpleJobQueue {
     jobs: RefCell<VecDeque<NativeJob>>,
@@ -137,6 +176,7 @@ impl Debug for SimpleJobQueue {
 
 impl SimpleJobQueue {
     #[allow(dead_code)]
+    /// Creates an empty synchronous FIFO job queue.
     pub fn new() -> Self {
         Self::default()
     }
@@ -147,21 +187,24 @@ impl JobQueue for SimpleJobQueue {
         self.jobs.borrow_mut().push_back(job);
     }
 
-    fn run_jobs(&self, context: &rust_jsc::JSContext) {
+    fn run_jobs(&self, context: &rust_jsc::JSContext) -> JsResult<()> {
         // Yeah, I have no idea why Rust extends the lifetime of a `RefCell` that should be immediately
         // dropped after calling `pop_front`.
         let mut next_job = self.jobs.borrow_mut().pop_front();
         while let Some(job) = next_job {
-            if job.call(context).is_err() {
-                // TODO: Handle error
-                // return;
-            };
+            job.call(context)?;
             next_job = self.jobs.borrow_mut().pop_front();
         }
+        Ok(())
     }
 
-    fn enqueue_future_job(&self, _: FutureJob) {
-        panic!("Future jobs are not supported in the simple job queue");
+    fn enqueue_future_job(&self, _future: FutureJob) {
+        self.enqueue_promise_job(NativeJob::new(|context| {
+            Err(JSError::with_message(
+                context,
+                "future jobs are not supported in the simple job queue",
+            )?)
+        }));
     }
 
     fn len(&self) -> usize {
@@ -169,6 +212,11 @@ impl JobQueue for SimpleJobQueue {
     }
 }
 
+/// Runtime-owned wrapper for a pending async completion.
+///
+/// Blocking wrappers keep the event loop alive until the future resolves. The
+/// wrapper owns only Rust futures and queue bookkeeping; JavaScriptCore handles
+/// must be protected separately and used only by the returned `NativeJob`.
 pub struct FutureJobWrapper {
     future: FutureJob,
     // If true, the future prevents the event loop from exiting
@@ -182,29 +230,38 @@ impl Future for FutureJobWrapper {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let future = Pin::new(&mut self.future);
         let poll_result = future.poll(cx);
-        if let Poll::Ready(_) = &poll_result {
-            if self.prevent_exit {
-                if let Some(queue) = self.queue.upgrade() {
-                    queue.borrow_mut().futures_prevent_exit_count -= 1;
-                }
+        if poll_result.is_ready() && self.prevent_exit {
+            if let Some(queue) = self.queue.upgrade() {
+                queue.borrow_mut().futures_prevent_exit_count -= 1;
             }
         }
         poll_result
     }
 }
 
+/// Shared inner state for the async job queue.
+///
+/// This state is held through `Rc<RefCell<_>>`, so it is local to the
+/// JavaScript thread and not safe to share across worker threads.
 pub struct AsyncJobQueueInner {
+    /// Native jobs ready to run on the JavaScript thread.
     pub jobs: VecDeque<NativeJob>,
-    // Count of futures that prevent the event loop from exiting
+    /// Count of pending futures that keep the runtime alive.
     pub futures_prevent_exit_count: usize,
 }
 
 impl AsyncJobQueueInner {
+    /// Appends a ready native job.
     pub fn push_job(&mut self, job: NativeJob) {
         self.jobs.push_back(job);
     }
 }
 
+/// Async completion queue used by the KedoJS runtime event loop.
+///
+/// Futures are polled by `Runtime::idle`/`Runtime::run_event_loop`. Completed
+/// futures produce `NativeJob`s, and those jobs are executed with the runtime
+/// `JSContext` on the JavaScript thread.
 pub struct AsyncJobQueue {
     inner: Rc<RefCell<AsyncJobQueueInner>>,
     futures: FuturesUnordered<FutureJobWrapper>,
@@ -218,6 +275,7 @@ impl Debug for AsyncJobQueue {
 }
 
 impl AsyncJobQueue {
+    /// Creates an empty async job queue.
     pub fn new() -> Self {
         Self {
             inner: Rc::new(RefCell::new(AsyncJobQueueInner {
@@ -229,15 +287,23 @@ impl AsyncJobQueue {
         }
     }
 
+    /// Returns whether the queue has no ready jobs and no blocking futures.
     pub fn is_empty(&self) -> bool {
-        self.inner.borrow().jobs.is_empty()
-            && self.inner.borrow().futures_prevent_exit_count == 0
+        let inner = self.inner.borrow();
+        inner.jobs.is_empty() && inner.futures_prevent_exit_count == 0
     }
 
+    /// Returns a weak handle to the inner queue state.
+    ///
+    /// This is used only for event-loop liveness bookkeeping. It does not grant
+    /// permission to move JavaScriptCore handles across threads.
     pub fn leak(&self) -> Weak<RefCell<AsyncJobQueueInner>> {
         Rc::downgrade(&self.inner)
     }
 
+    /// Polls pending futures and queues completed native jobs.
+    ///
+    /// Returns `Ready` when no ready jobs and no blocking futures remain.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         *self.waker.borrow_mut() = Some(cx.waker().clone());
         while let Poll::Ready(Some(job)) = self.futures.poll_next_unpin(cx) {
@@ -251,15 +317,17 @@ impl AsyncJobQueue {
         }
     }
 
+    /// Wakes the runtime task that last polled this queue, if any.
     pub fn wake(&self) {
         if let Some(waker) = self.waker.borrow().as_ref() {
             waker.wake_by_ref();
         }
     }
 
-    /// Spawns a new future job on the queue.
-    /// This method is used to spawn a new future job on the queue.
-    /// that does not prevent the event loop from exiting.
+    /// Spawns a future that does not keep the runtime alive.
+    ///
+    /// The future must not touch JavaScriptCore while it is polled. It should
+    /// return a `NativeJob` for JavaScript-visible completion.
     pub fn spawn_non_blocking(&self, future: FutureJob) {
         let wrapper = FutureJobWrapper {
             future,
@@ -267,11 +335,13 @@ impl AsyncJobQueue {
             queue: Weak::new(),
         };
         self.futures.push(wrapper);
+        self.wake();
     }
 
-    /// Spawns a new future job on the queue.
-    /// This method is used to spawn a new future job on the queue.
-    /// that prevents the event loop from exiting.
+    /// Spawns a future that keeps the runtime alive until completion.
+    ///
+    /// The future must not touch JavaScriptCore while it is polled. It should
+    /// return a `NativeJob` for JavaScript-visible completion.
     pub fn spawn(&self, future: FutureJob) {
         let wrapper = FutureJobWrapper {
             future,
@@ -284,30 +354,45 @@ impl AsyncJobQueue {
     }
 }
 
+impl Default for AsyncJobQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(debug_assertions)]
+fn log_job_error(error: &JSError, tag: &str) {
+    let message = error
+        .message()
+        .map(|message| message.to_string())
+        .unwrap_or_else(|_| "<message unavailable>".to_string());
+    let stack = error
+        .stack()
+        .map(|stack| stack.to_string())
+        .unwrap_or_else(|_| "<stack unavailable>".to_string());
+    println!("Job: {:?}, Error: {:?}", tag, message);
+    println!("Stack: {:?}", stack);
+}
+
 impl JobQueue for AsyncJobQueue {
     fn enqueue_promise_job(&self, job: NativeJob) {
         self.inner.borrow_mut().jobs.push_back(job);
     }
 
-    fn run_jobs(&self, context: &rust_jsc::JSContext) {
+    fn run_jobs(&self, context: &rust_jsc::JSContext) -> JsResult<()> {
         let mut next_job = self.inner.borrow_mut().jobs.pop_front();
         while let Some(job) = next_job {
             #[cfg(debug_assertions)]
             let tag = job.tag.clone();
 
-            let result = job.call(context);
-            if result.is_err() {
+            if let Err(error) = job.call(context) {
                 #[cfg(debug_assertions)]
-                {
-                    let error = result.unwrap_err();
-                    println!("Job: {:?}, Error: {:?}", tag, error.message().unwrap());
-                    println!("Stack: {:?}", error.stack().unwrap());
-                }
-
-                // TODO: Handle error
+                log_job_error(&error, &tag);
+                return Err(error);
             };
             next_job = self.inner.borrow_mut().jobs.pop_front();
         }
+        Ok(())
     }
 
     fn enqueue_future_job(&self, future: FutureJob) {
@@ -316,6 +401,10 @@ impl JobQueue for AsyncJobQueue {
 
     fn len(&self) -> usize {
         self.inner.borrow().jobs.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        AsyncJobQueue::is_empty(self)
     }
 }
 
@@ -326,19 +415,26 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::rc::{Rc, Weak};
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::task::{Context, Poll, Waker};
 
     // Helper function to create a no-op waker
     fn noop_waker() -> Waker {
-        fn clone(_: *const ()) -> RawWaker {
-            RawWaker::new(std::ptr::null(), &VTABLE)
+        futures::task::noop_waker()
+    }
+
+    #[derive(Default)]
+    struct CountingWake {
+        wakes: AtomicUsize,
+    }
+
+    impl futures::task::ArcWake for CountingWake {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.wakes.fetch_add(1, Ordering::SeqCst);
         }
-        fn wake(_: *const ()) {}
-        fn wake_by_ref(_: *const ()) {}
-        fn drop(_: *const ()) {}
-        static VTABLE: RawWakerVTable =
-            RawWakerVTable::new(clone, wake, wake_by_ref, drop);
-        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
     }
 
     #[test]
@@ -357,9 +453,9 @@ mod tests {
         });
 
         queue.enqueue_promise_job(job);
-        queue.run_jobs(&context);
+        queue.run_jobs(&context).unwrap();
 
-        assert_eq!(*executed.borrow(), true);
+        assert!(*executed.borrow());
     }
 
     #[test]
@@ -385,10 +481,10 @@ mod tests {
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         while queue.poll(&mut cx).is_pending() {
-            queue.run_jobs(&context);
+            queue.run_jobs(&context).unwrap();
         }
 
-        assert_eq!(*executed.borrow(), true);
+        assert!(*executed.borrow());
     }
 
     #[test]
@@ -407,7 +503,7 @@ mod tests {
             queue.enqueue_promise_job(job);
         }
 
-        queue.run_jobs(&context);
+        queue.run_jobs(&context).unwrap();
 
         assert_eq!(*execution_order.borrow(), vec![0, 1, 2, 3, 4]);
     }
@@ -432,7 +528,7 @@ mod tests {
 
         let poll_result = wrapper.future.as_mut().poll(&mut cx);
 
-        assert_eq!(*polled.borrow(), true);
+        assert!(*polled.borrow());
         assert!(poll_result.is_ready());
     }
 
@@ -496,9 +592,27 @@ mod tests {
         let _ = queue.poll(&mut cx);
 
         assert!(!queue.is_empty());
-        queue.run_jobs(&context);
+        queue.run_jobs(&context).unwrap();
 
         // Since the future completes immediately, the queue should now be empty
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn test_run_jobs_returns_first_error_and_keeps_remaining_jobs() {
+        let context = rust_jsc::JSContext::new();
+        let queue = AsyncJobQueue::new();
+
+        queue.enqueue_promise_job(NativeJob::new(|ctx| {
+            Err(JSError::with_message(ctx, "job failed")?)
+        }));
+        queue.enqueue_promise_job(NativeJob::new(|_ctx| Ok(())));
+
+        let error = queue.run_jobs(&context).unwrap_err();
+        assert_eq!(error.message().unwrap().to_string(), "job failed");
+        assert_eq!(queue.len(), 1);
+
+        queue.run_jobs(&context).unwrap();
         assert!(queue.is_empty());
     }
 
@@ -512,5 +626,22 @@ mod tests {
         queue.spawn_non_blocking(future_job);
 
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn test_spawn_non_blocking_wakes_polled_queue() {
+        let mut queue = AsyncJobQueue::new();
+        let wake_counter = Arc::new(CountingWake::default());
+        let waker = futures::task::waker(wake_counter.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let _ = queue.poll(&mut cx);
+        assert_eq!(wake_counter.wakes.load(Ordering::SeqCst), 0);
+
+        let future_job: FutureJob = Box::pin(async { NativeJob::new(|_ctx| Ok(())) });
+        queue.spawn_non_blocking(future_job);
+
+        assert!(queue.is_empty());
+        assert_eq!(wake_counter.wakes.load(Ordering::SeqCst), 1);
     }
 }

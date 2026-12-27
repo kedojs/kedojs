@@ -1,5 +1,5 @@
 import { readableStreamResource } from "@kedo:int/std/stream";
-import { extractBody, mixinBody } from "./Body";
+import { cloneBody, extractBody, isBodyUnusable, mixinBody } from "./Body";
 import {
     _headers,
     _illegalConstructor,
@@ -43,6 +43,23 @@ const defaultInnerResponse = (): InnerResponse => {
     return response;
 };
 
+const cloneInnerResponse = (
+    response: InnerResponse,
+    body: Uint8Array | ExtractedBody | null,
+): InnerResponse => {
+    const urlList = response.urlList.map((url) => new URL(url.href));
+    return {
+        ...response,
+        headerList: response.headerList.map(([name, value]) => [name, value]),
+        body,
+        urlList,
+        get url() {
+            if (this.urlList.length === 0) return null;
+            return this.urlList[this.urlList.length - 1];
+        },
+    };
+};
+
 const reasonPhraseRegex = /^[\t !-~\x80-\xFF]+$/;
 
 const isReasonPhraseToken = (input: string): boolean => {
@@ -50,7 +67,13 @@ const isReasonPhraseToken = (input: string): boolean => {
 };
 
 const isNullBodyStatus = (status: number): boolean => {
-    return status === 101 || status === 204 || status === 205 || status === 304;
+    return (
+        status === 101 ||
+        status === 103 ||
+        status === 204 ||
+        status === 205 ||
+        status === 304
+    );
 };
 
 const isRedirectStatus = (status: number): boolean => {
@@ -74,8 +97,7 @@ const initializeResponse = (
     // 1. If init["status"] is not in the range 200 to 599, inclusive, then throw a RangeError.
     if (
         init?.status !== undefined &&
-        (init.status < 200 || init.status > 599) &&
-        init.status !== 101
+        (init.status < 200 || init.status > 599)
     ) {
         throw new RangeError("Status code is out of range.");
     }
@@ -102,15 +124,12 @@ const initializeResponse = (
         // Set response’s response’s body to body.
         response[_response].body = body;
         // If body’s type is non-null and response’s header list does not contain `Content-Type`, then append (`Content-Type`, body’s type) to response’s header list.
-        if (
-            type !== null &&
-            !response[_response].headerList.some(
-                ([name]) => name?.toLowerCase() === "content-type",
-            )
-        ) {
-            response[_response].headerList.push(["Content-Type", type]);
+        if (type !== null && !response[_headers].has("Content-Type")) {
+            response[_headers].append("Content-Type", type);
         }
     }
+
+    response[_response].headerList = headerInnerList(response[_headers]);
 };
 
 
@@ -174,7 +193,7 @@ class Response {
         return response;
     }
 
-    static redirect(url: string, status: number): Response {
+    static redirect(url: string, status: number = 302): Response {
         // Let parsedURL be the result of parsing url with current settings object’s API base URL.
         const parsedURL = new URL(url);
         // If status is not a redirect status, then throw a RangeError.
@@ -189,8 +208,9 @@ class Response {
         // Let value be parsedURL, serialized and isomorphic encoded.
         const value = parsedURL.href;
         // Append (`Location`, value) to responseObject’s response’s header list.
-        response[_response].headerList.push(["Location", value]);
-        response[_headers] = new Headers(response[_response].headerList);
+        response[_headers] = new Headers([]);
+        fillHeadersMapFrom([["Location", value]], response[_headers], "immutable");
+        response[_response].headerList = headerInnerList(response[_headers]);
         // Return responseObject.
         return response;
     }
@@ -228,9 +248,31 @@ class Response {
         return this[_headers];
     }
 
-    // TODO: Implement this method
     clone(): Response {
-        throw new Error("Not implemented.");
+        if ((this as any).bodyUsed || isBodyUnusable(this[_response].body)) {
+            throw new TypeError("Body has already been consumed.");
+        }
+
+        const clonedBody = cloneBody(this[_response].body);
+        if (clonedBody.original !== this[_response].body) {
+            this[_response].body = clonedBody.original;
+            mixinBody(this, _responseBody as any);
+        }
+
+        const response = new Response(_illegalConstructor as any);
+        response[_response] = cloneInnerResponse(
+            this[_response],
+            clonedBody.clone,
+        );
+        response[_headers] = new Headers([]);
+        fillHeadersMapFrom(
+            response[_response].headerList,
+            response[_headers],
+            "response",
+        );
+        response[_response].headerList = headerInnerList(response[_headers]);
+        mixinBody(response, _responseBody as any);
+        return response;
     }
 }
 

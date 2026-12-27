@@ -19,13 +19,70 @@ type ServeOptions = {
     hostname?: string;
     port?: number;
     signal?: AbortSignal;
-    onListen?: (args: any) => void;
+    onListen?: (args: ServeListenInfo) => void;
     onError?: OnErrorHandler;
     handler?: ServerHandler;
 };
 
+type TlsCertificate = {
+    keyFormat?: "pem";
+    key: string;
+    cert: string;
+};
+
+type TlsCertificateInput = Partial<TlsCertificate> & {
+    keyFormat?: string;
+};
+
+type ServeListenInfo = {
+    hostname: string;
+    port: number;
+    key?: string;
+    cert?: string;
+};
+
 type OnErrorHandler = (error: any) => Response | Promise<Response>;
 type ServerHandler = (request: Request) => Response | Promise<Response>;
+
+const DEFAULT_HOSTNAME = "127.0.0.1";
+const DEFAULT_PORT = 8080;
+
+function hasTlsFields(value: unknown): value is TlsCertificateInput {
+    if (value === null || typeof value !== "object") {
+        return false;
+    }
+
+    return "key" in value || "cert" in value || "keyFormat" in value;
+}
+
+function resolveTlsCertificate(
+    ...candidates: unknown[]
+): TlsCertificate | undefined {
+    const candidate = candidates.find(hasTlsFields);
+    if (candidate === undefined) {
+        return undefined;
+    }
+
+    if (candidate.keyFormat !== undefined && candidate.keyFormat !== "pem") {
+        throw new TypeError(
+            "Kedo.serve TLS currently supports PEM key/cert strings only",
+        );
+    }
+
+    if (typeof candidate.key !== "string" || typeof candidate.cert !== "string") {
+        throw new TypeError("Both TLS key and certificate are required");
+    }
+
+    if (candidate.key.length === 0 || candidate.cert.length === 0) {
+        throw new TypeError("TLS key and certificate must be non-empty PEM strings");
+    }
+
+    return {
+        keyFormat: "pem",
+        key: candidate.key,
+        cert: candidate.cert,
+    };
+}
 
 // Predefined responses to avoid creating new objects
 const INTERNAL_SERVER_ERROR: HttpResponse = Object.freeze({
@@ -34,11 +91,24 @@ const INTERNAL_SERVER_ERROR: HttpResponse = Object.freeze({
     headers: [["content-type", "text/plain"]],
 } as HttpResponse);
 
-function formatAddress(address: string): [string, string] {
+function parsePort(port: string): number {
+    const parsedPort = Number(port);
+    if (
+        !Number.isInteger(parsedPort) ||
+        parsedPort < 0 ||
+        parsedPort > 65535
+    ) {
+        throw new Error(`Invalid address format: invalid port "${port}"`);
+    }
+
+    return parsedPort;
+}
+
+function formatAddress(address: string): [string, number] {
     // Handle IPv6 addresses in brackets
     const ipv6Match = address.match(/^\[(.+)\]:(\d+)$/);
     if (ipv6Match) {
-        return [`[${ipv6Match[1]}]`, ipv6Match[2]];
+        return [`[${ipv6Match[1]}]`, parsePort(ipv6Match[2])];
     }
 
     // Handle IPv4 addresses and regular hostnames
@@ -50,7 +120,7 @@ function formatAddress(address: string): [string, string] {
     const hostname = address.substring(0, lastColonIndex);
     const port = address.substring(lastColonIndex + 1);
 
-    return [hostname, port];
+    return [hostname, parsePort(port)];
 }
 
 function serve(
@@ -65,12 +135,12 @@ function serve(
     if (typeof options === "function") {
         handler = options;
         serverOptions = _serverOptions as ServeOptions;
-        tlsCertificate = _serverOptions as TlsCertificate;
-    } else if (typeof options === "object") {
+        tlsCertificate = resolveTlsCertificate(_serverOptions);
+    } else if (options !== null && typeof options === "object") {
         if (typeof options.handler === "function") {
             handler = options.handler;
             serverOptions = options;
-            tlsCertificate = _serverOptions as TlsCertificate;
+            tlsCertificate = resolveTlsCertificate(options, _serverOptions);
         }
     }
 
@@ -89,10 +159,11 @@ function serve(
     let internalOptions: InternalServerOptions = {
         onError,
         signal: internalSignal,
+        keyFormat: tlsCertificate?.keyFormat,
         key: tlsCertificate?.key,
         cert: tlsCertificate?.cert,
-        port: serverOptions?.port || 8080,
-        hostname: serverOptions?.hostname || "0.0.0.0",
+        port: serverOptions?.port ?? DEFAULT_PORT,
+        hostname: serverOptions?.hostname ?? DEFAULT_HOSTNAME,
     };
 
     asyncOp(op_internal_start_server, internalOptions)

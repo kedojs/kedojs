@@ -1,11 +1,12 @@
 use encoding_rs::Decoder;
 use encoding_rs::Encoding;
-use kedo_core::{downcast_state, ClassTable, ProtoTable};
+use kedo_core::{try_state, ClassTable, ProtoTable};
 use rust_jsc::{
-    class::ClassError, constructor, JSClass, JSClassAttribute, JSContext, JSError,
-    JSObject, JSResult, JSValue,
+    class::ClassError, constructor, CallbackContext, ConstructorObject, JSClass,
+    JSClassAttribute, JSContext, JSError, JSObject, JSResult,
 };
 
+/// Native state stored inside the JavaScript `TextDecoder` object.
 pub struct InnerTextDecoder {
     pub decoder: Decoder,
     pub fatal: bool,
@@ -14,6 +15,7 @@ pub struct InnerTextDecoder {
 }
 
 impl InnerTextDecoder {
+    /// Creates a decoder state object from the selected encoding and options.
     pub fn new(decoder: Decoder, fatal: bool, ignore_bom: bool) -> Self {
         Self {
             decoder,
@@ -23,12 +25,21 @@ impl InnerTextDecoder {
     }
 }
 
+/// JavaScript-visible `TextDecoder` class bridge.
+///
+/// The private data stored on instances is `InnerTextDecoder`.
 pub struct EncodingTextDecoder {}
 
 impl EncodingTextDecoder {
     pub const CLASS_NAME: &'static str = "EncodingTextDecoder";
     pub const PROTO_NAME: &'static str = "EncodingTextDecoderPrototype";
 
+    /// Registers the `TextDecoder` prototype object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a class error when the class table does not contain the decoder
+    /// class.
     pub fn init_proto(
         proto_manager: &mut ProtoTable,
         manager: &mut ClassTable,
@@ -36,27 +47,44 @@ impl EncodingTextDecoder {
     ) -> Result<(), ClassError> {
         let class = manager
             .get::<EncodingTextDecoder>()
-            .expect("EncodingTextDecoder Class not found");
+            .ok_or(ClassError::CreateFailed)?;
         let template_object = class.object::<InnerTextDecoder>(ctx, None);
         proto_manager
             .insert(EncodingTextDecoder::PROTO_NAME.to_string(), template_object);
         Ok(())
     }
 
+    /// Installs the `TextDecoder` constructor template on `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JavaScript error when runtime state or the prototype template
+    /// is unavailable.
     pub fn template_object(ctx: &JSContext, scope: &JSObject) -> JSResult<()> {
-        let state = downcast_state(ctx);
-        let template_object = state
-            .protos()
-            .get(EncodingTextDecoder::PROTO_NAME)
-            .expect("EncodingTextDecoder Proto not found");
+        let state = try_state(ctx)?;
+        let template_object = match state.protos().get(EncodingTextDecoder::PROTO_NAME) {
+            Some(template_object) => template_object,
+            None => {
+                return Err(JSError::new_typ(
+                    ctx,
+                    "EncodingTextDecoderPrototype is not defined",
+                )?)
+            }
+        };
         scope.set_property(
             EncodingTextDecoder::CLASS_NAME,
-            &template_object,
+            template_object,
             Default::default(),
         )?;
         Ok(())
     }
 
+    /// Registers the JavaScriptCore class for `TextDecoder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a class creation error if JavaScriptCore rejects the class
+    /// definition.
     pub fn init_class(manaager: &mut ClassTable) -> Result<(), ClassError> {
         let builder = JSClass::builder(Self::CLASS_NAME);
         let class = builder
@@ -70,33 +98,34 @@ impl EncodingTextDecoder {
 
     #[constructor]
     fn constructor(
-        ctx: JSContext,
-        constructor: JSObject,
-        args: &[JSValue],
-    ) -> JSResult<JSValue> {
-        let label = args
-            .get(0)
-            .ok_or_else(|| JSError::new_typ(&ctx, "Missing Label argument").unwrap())?
-            .as_string()?
-            .to_string();
-        let fatal = args
-            .get(1)
-            .ok_or_else(|| JSError::new_typ(&ctx, "Missing Fatal argument").unwrap())?
-            .as_boolean();
-        let ignore_bom = args
-            .get(2)
-            .and_then(|arg| Some(arg.as_boolean()))
-            .unwrap_or(false);
+        ctx: CallbackContext,
+        constructor: ConstructorObject,
+        label: String,
+        fatal: bool,
+        ignore_bom: Option<bool>,
+    ) -> JSResult<JSObject> {
+        let ignore_bom = ignore_bom.unwrap_or(false);
 
-        let state = downcast_state(&ctx);
-        let class = state
-            .classes()
-            .get::<EncodingTextDecoder>()
-            .unwrap();
+        let state = try_state(&ctx)?;
+        let class = match state.classes().get::<EncodingTextDecoder>() {
+            Some(class) => class,
+            None => {
+                return Err(JSError::new_typ(
+                    &ctx,
+                    "EncodingTextDecoder class not found",
+                )?)
+            }
+        };
 
-        let encoding = Encoding::for_label(label.as_bytes()).ok_or_else(|| {
-            JSError::new_typ(&ctx, format!("Invalid encoding label: {}", label)).unwrap()
-        })?;
+        let encoding = match Encoding::for_label(label.as_bytes()) {
+            Some(encoding) => encoding,
+            None => {
+                return Err(JSError::new_typ(
+                    &ctx,
+                    format!("Invalid encoding label: {}", label),
+                )?)
+            }
+        };
         let decoder = if ignore_bom {
             encoding.new_decoder_without_bom_handling()
         } else {
@@ -104,9 +133,8 @@ impl EncodingTextDecoder {
         };
 
         let inner_decoder = InnerTextDecoder::new(decoder, fatal, ignore_bom);
-        let object =
-            class.object::<InnerTextDecoder>(&ctx, Some(inner_decoder));
-        object.set_prototype(&constructor);
-        Ok(object.into())
+        let object = class.object::<InnerTextDecoder>(&ctx, Some(inner_decoder));
+        object.set_prototype(constructor.as_object());
+        Ok(object)
     }
 }

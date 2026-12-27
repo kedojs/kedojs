@@ -41,6 +41,12 @@ impl TryFrom<&str> for DecoderType {
 
 type IncomingStreamReader = StreamReader<IncomingBodyStream, Bytes>;
 
+/// HTTP body decoder stream for incoming request/response bytes.
+///
+/// The decoder owns the underlying body stream and maps compression or I/O
+/// failures into `FetchError`. It currently selects at most the first
+/// `Content-Encoding` value; multi-step reverse-order decoding remains a known
+/// conformance gap tracked by the master plan.
 #[derive(Debug)]
 pub struct StreamDecoder {
     inner: Inner,
@@ -57,6 +63,7 @@ enum Inner {
 }
 
 impl StreamDecoder {
+    /// Decode an incoming body as gzip.
     pub fn gzip(stream: IncomingBodyStream) -> Self {
         let encoder = GzipDecoder::new(StreamReader::new(stream));
         let inner = FramedRead::new(encoder, BytesCodec::new());
@@ -65,6 +72,7 @@ impl StreamDecoder {
         }
     }
 
+    /// Decode an incoming body as Brotli.
     pub fn brotli(stream: IncomingBodyStream) -> Self {
         let encoder = BrotliDecoder::new(StreamReader::new(stream));
         let inner = FramedRead::new(encoder, BytesCodec::new());
@@ -73,6 +81,7 @@ impl StreamDecoder {
         }
     }
 
+    /// Decode an incoming body as Zstandard.
     pub fn zstd(stream: IncomingBodyStream) -> Self {
         let encoder = ZstdDecoder::new(StreamReader::new(stream));
         let inner = FramedRead::new(encoder, BytesCodec::new());
@@ -81,6 +90,7 @@ impl StreamDecoder {
         }
     }
 
+    /// Decode an incoming body as zlib/deflate.
     pub fn deflate(stream: IncomingBodyStream) -> Self {
         let encoder = ZlibDecoder::new(StreamReader::new(stream));
         let inner = FramedRead::new(encoder, BytesCodec::new());
@@ -89,16 +99,40 @@ impl StreamDecoder {
         }
     }
 
+    /// Pass incoming body bytes through without decoding.
     pub fn plain(stream: IncomingBodyStream) -> Self {
         Self {
             inner: Inner::Plain(stream),
         }
     }
 
+    /// Wrap an internal byte-channel reader as a body decoder stream.
+    ///
+    /// This path is used for KedoJS-generated bodies that are already decoded.
     pub fn internal_stream(stream: UnboundedBufferChannelReader<Vec<u8>>) -> Self {
         Self {
             inner: Inner::InternalStream(stream),
         }
+    }
+
+    fn detect_decoder_type(headers: &hyper::header::HeaderMap) -> Option<DecoderType> {
+        if headers
+            .get(CONTENT_LENGTH)
+            .map(|v| v == "0")
+            .unwrap_or(false)
+        {
+            return None;
+        }
+
+        let encoding = headers.get(CONTENT_ENCODING)?;
+        let encoding_str = encoding.to_str().ok()?;
+        let first_encoding = encoding_str
+            .split(',')
+            .next()
+            .map(str::trim)
+            .unwrap_or_default();
+
+        DecoderType::try_from(first_encoding).ok()
     }
 
     /// Efficiently detects the appropriate decoder based on Content-Encoding headers.
@@ -117,40 +151,13 @@ impl StreamDecoder {
         stream: IncomingBodyStream,
         headers: &hyper::header::HeaderMap,
     ) -> Self {
-        // For empty bodies, use plain decoder regardless of encoding headers
-        if headers
-            .get(CONTENT_LENGTH)
-            .map(|v| v == "0")
-            .unwrap_or(false)
-        {
-            return Self::plain(stream);
+        match Self::detect_decoder_type(headers) {
+            Some(DecoderType::Gzip) => Self::gzip(stream),
+            Some(DecoderType::Brotli) => Self::brotli(stream),
+            Some(DecoderType::Zstd) => Self::zstd(stream),
+            Some(DecoderType::Deflate) => Self::deflate(stream),
+            None => Self::plain(stream),
         }
-
-        // TODO: Handle Transfer-Encoding header if needed
-        // Find the Content-Encoding header if it exists
-        if let Some(encoding) = headers.get(CONTENT_ENCODING) {
-            // Only process the first encoding value for now
-            // TODO: Support multiple encodings (e.g., "deflate, gzip") in the future
-            if let Ok(encoding_str) = encoding.to_str() {
-                let first_encoding = encoding_str
-                    .split(',')
-                    .next()
-                    .map(str::trim)
-                    .unwrap_or_default();
-
-                // Match on the first encoding type
-                return match first_encoding {
-                    "gzip" => Self::gzip(stream),
-                    "br" => Self::brotli(stream),
-                    "zstd" => Self::zstd(stream),
-                    "deflate" => Self::deflate(stream),
-                    // If encoding is empty or not supported, use plain
-                    _ => Self::plain(stream),
-                };
-            }
-        }
-
-        Self::plain(stream)
     }
 
     // Helper method to poll the inner stream and handle common result mapping
@@ -179,31 +186,24 @@ impl Stream for StreamDecoder {
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = std::pin::Pin::into_inner(self);
 
-        loop {
-            break match this.inner {
-                Inner::Gzip(ref mut decoder) => {
-                    Self::poll_compressed(Pin::new(decoder), cx)
+        match this.inner {
+            Inner::Gzip(ref mut decoder) => Self::poll_compressed(Pin::new(decoder), cx),
+            Inner::Brotli(ref mut decoder) => {
+                Self::poll_compressed(Pin::new(decoder), cx)
+            }
+            Inner::Zstd(ref mut decoder) => Self::poll_compressed(Pin::new(decoder), cx),
+            Inner::Deflate(ref mut decoder) => {
+                Self::poll_compressed(Pin::new(decoder), cx)
+            }
+            Inner::Plain(ref mut stream) => Pin::new(stream).poll_next(cx),
+            Inner::InternalStream(ref mut stream) => match Pin::new(stream).poll_next(cx)
+            {
+                std::task::Poll::Ready(Some(chunk)) => {
+                    std::task::Poll::Ready(Some(Ok(Bytes::from(chunk))))
                 }
-                Inner::Brotli(ref mut decoder) => {
-                    Self::poll_compressed(Pin::new(decoder), cx)
-                }
-                Inner::Zstd(ref mut decoder) => {
-                    Self::poll_compressed(Pin::new(decoder), cx)
-                }
-                Inner::Deflate(ref mut decoder) => {
-                    Self::poll_compressed(Pin::new(decoder), cx)
-                }
-                Inner::Plain(ref mut stream) => Pin::new(stream).poll_next(cx),
-                Inner::InternalStream(ref mut stream) => {
-                    match Pin::new(stream).poll_next(cx) {
-                        std::task::Poll::Ready(Some(chunk)) => {
-                            std::task::Poll::Ready(Some(Ok(Bytes::from(chunk))))
-                        }
-                        std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-                        std::task::Poll::Pending => std::task::Poll::Pending,
-                    }
-                }
-            };
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            },
         }
     }
 
@@ -258,12 +258,6 @@ impl Body for StreamDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::body::IncomingBodyStream;
-
-    // Helper to create an empty IncomingBodyStream for testing
-    fn create_empty_stream() -> IncomingBodyStream {
-        IncomingBodyStream::new_test()
-    }
 
     // Helper to create headers with the specified encoding
     fn create_mock_headers(encoding: Option<&str>) -> hyper::HeaderMap {
@@ -278,19 +272,19 @@ mod tests {
     async fn test_detect_from_headers() {
         // Test with gzip encoding
         let headers = create_mock_headers(Some("gzip"));
-        let decoder = StreamDecoder::detect_encoding(create_empty_stream(), &headers);
-        assert!(matches!(decoder.inner, Inner::Gzip(_)));
+        assert_eq!(
+            StreamDecoder::detect_decoder_type(&headers),
+            Some(DecoderType::Gzip)
+        );
 
         // Test with no encoding
         let headers = create_mock_headers(None);
-        let decoder = StreamDecoder::detect_encoding(create_empty_stream(), &headers);
-        assert!(matches!(decoder.inner, Inner::Plain(_)));
+        assert_eq!(StreamDecoder::detect_decoder_type(&headers), None);
 
         // Test with content-length: 0 and encoding
         let mut headers = create_mock_headers(Some("gzip"));
         headers.insert(CONTENT_LENGTH, "0".parse().unwrap());
-        let decoder = StreamDecoder::detect_encoding(create_empty_stream(), &headers);
-        assert!(matches!(decoder.inner, Inner::Plain(_)));
+        assert_eq!(StreamDecoder::detect_decoder_type(&headers), None);
     }
 
     #[tokio::test]
@@ -299,38 +293,41 @@ mod tests {
 
         // Test with gzip encoding
         headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
-        let decoder = StreamDecoder::detect_encoding(create_empty_stream(), &headers);
-        assert!(matches!(decoder.inner, Inner::Gzip(_)));
+        assert_eq!(
+            StreamDecoder::detect_decoder_type(&headers),
+            Some(DecoderType::Gzip)
+        );
 
         // Test with brotli encoding
         headers.clear();
         headers.insert(CONTENT_ENCODING, "br".parse().unwrap());
-        let decoder = StreamDecoder::detect_encoding(create_empty_stream(), &headers);
-        assert!(matches!(decoder.inner, Inner::Brotli(_)));
+        assert_eq!(
+            StreamDecoder::detect_decoder_type(&headers),
+            Some(DecoderType::Brotli)
+        );
 
         // Test with multiple encodings - should use the first one
         headers.clear();
         headers.insert(CONTENT_ENCODING, "deflate, gzip".parse().unwrap());
-        let decoder = StreamDecoder::detect_encoding(create_empty_stream(), &headers);
-        assert!(matches!(decoder.inner, Inner::Deflate(_)));
+        assert_eq!(
+            StreamDecoder::detect_decoder_type(&headers),
+            Some(DecoderType::Deflate)
+        );
 
         // Test with empty content-length
         headers.clear();
         headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
         headers.insert(CONTENT_LENGTH, "0".parse().unwrap());
-        let decoder = StreamDecoder::detect_encoding(create_empty_stream(), &headers);
-        assert!(matches!(decoder.inner, Inner::Plain(_)));
+        assert_eq!(StreamDecoder::detect_decoder_type(&headers), None);
 
         // Test with no encoding
         headers.clear();
-        let decoder = StreamDecoder::detect_encoding(create_empty_stream(), &headers);
-        assert!(matches!(decoder.inner, Inner::Plain(_)));
+        assert_eq!(StreamDecoder::detect_decoder_type(&headers), None);
 
         // Test with unsupported encoding
         headers.clear();
         headers.insert(CONTENT_ENCODING, "dcb".parse().unwrap());
-        let decoder = StreamDecoder::detect_encoding(create_empty_stream(), &headers);
-        assert!(matches!(decoder.inner, Inner::Plain(_)));
+        assert_eq!(StreamDecoder::detect_decoder_type(&headers), None);
     }
 
     #[tokio::test]

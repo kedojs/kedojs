@@ -43,7 +43,7 @@ impl From<hyper_util::client::legacy::Error> for FetchError {
 
 impl From<FetchError> for io::Error {
     fn from(error: FetchError) -> Self {
-        io::Error::new(io::ErrorKind::Other, error.message)
+        io::Error::other(error.message)
     }
 }
 

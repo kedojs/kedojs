@@ -55,8 +55,8 @@ class URLSearchParams {
         let serializedQuery: string | null = this.toString();
         if (serializedQuery === "") {
             serializedQuery = null;
-            return;
         }
+
         this[_urlObject][_urlRecord].set("query", serializedQuery);
         if (serializedQuery === null) {
             potentiallyStripTrailingSpacesFromOpaquePath(this[_urlObject]);
@@ -237,7 +237,10 @@ class URL {
     }
 
     set protocol(value: string) {
-        this[_urlRecord].set("scheme", value);
+        this[_urlRecord].set(
+            "scheme",
+            value.endsWith(":") ? value.slice(0, -1) : value,
+        );
     }
 
     // The username getter steps are to return this’s URL’s username.
@@ -302,9 +305,7 @@ class URL {
 
         const [host, port] = value.split(":");
         this[_urlRecord].set("host", host);
-        if (port) {
-            this[_urlRecord].set("port", port);
-        }
+        this[_urlRecord].set("port", port ? port : null as any);
     }
 
     // The hostname getter steps are:

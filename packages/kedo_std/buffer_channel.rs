@@ -4,12 +4,18 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+/// Error values returned by KedoJS buffer-channel readers and writers.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum StreamError {
+    /// Channel was explicitly closed.
     Closed,
+    /// Bounded channel has no available capacity for a synchronous write.
     ChannelFull,
+    /// Sender failed with an implementation-specific message.
     SendError(String),
+    /// The single reader half has already been acquired.
     ReceiverTaken,
+    /// No item is available from a synchronous read.
     Empty,
 }
 
@@ -25,9 +31,9 @@ impl std::fmt::Display for StreamError {
     }
 }
 
-impl Into<f64> for StreamError {
-    fn into(self) -> f64 {
-        match self {
+impl From<StreamError> for f64 {
+    fn from(value: StreamError) -> Self {
+        match value {
             StreamError::Closed => -1.0,
             StreamError::ChannelFull => -2.0,
             StreamError::ReceiverTaken => -3.0,
@@ -51,7 +57,7 @@ impl Into<f64> for StreamError {
 /// ```
 /// use kedo_std::StreamCompletion;
 ///
-/// let completion = StreamCompletion::new();
+/// let completion = StreamCompletion::default();
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct StreamCompletion {
@@ -74,10 +80,10 @@ impl StreamCompletion {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.borrow_mut().closed
+        self.inner.borrow().closed
     }
 
-    pub fn set_waker(&mut self, waker: std::task::Waker) {
+    pub fn set_waker(&self, waker: std::task::Waker) {
         self.inner.borrow_mut().waker = Some(waker);
     }
 }
@@ -86,31 +92,48 @@ impl Future for StreamCompletion {
     type Output = Result<(), StreamError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.is_closed() {
+        let completion = self.as_ref().get_ref();
+
+        if completion.is_closed() {
             Poll::Ready(Ok(()))
         } else {
-            let self_mut = unsafe { self.get_unchecked_mut() };
-            self_mut.set_waker(cx.waker().clone());
+            completion.set_waker(cx.waker().clone());
             Poll::Pending
         }
     }
 }
 
+/// Common interface for KedoJS internal byte/event channels.
+///
+/// Channels have one reader half and a writer handle. Acquiring the reader is a
+/// transfer; acquiring a writer may clone the underlying sender depending on
+/// the concrete channel implementation.
 pub trait BufferChannel<R, W> {
+    /// Take the reader half if it has not already been acquired.
     fn acquire_reader(&mut self) -> Option<R>;
+    /// Acquire a writer handle.
     fn acquire_writer(&mut self) -> Option<W>;
+    /// Borrow the current writer handle when it is still available.
     fn writer(&self) -> Option<&W>;
+    /// Close the channel and wake completion waiters.
     fn close(&mut self);
+    /// Return a future that resolves when the channel is closed.
     fn completion(&self) -> StreamCompletion;
 }
 
+/// Reader half for KedoJS internal channels.
 pub trait BufferChannelReader<T> {
+    /// Attempt to read one item without waiting.
     fn try_read(&mut self) -> Result<T, StreamError>;
+    /// Wait for one item.
     fn read(&mut self) -> impl Future<Output = Result<T, StreamError>>;
 }
 
+/// Writer half for KedoJS internal channels.
 pub trait BufferChannelWriter<T> {
+    /// Attempt to write one item without waiting.
     fn try_write(&self, item: T) -> Result<(), StreamError>;
+    /// Write one item, waiting for capacity when the implementation supports it.
     fn write(&self, item: T) -> impl Future<Output = Result<(), StreamError>>;
 }
 
@@ -169,6 +192,7 @@ impl<T> BoundedBufferChannel<T> {
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::BoundedBufferChannel;
     /// let channel = BoundedBufferChannel::<i32>::new(10); // Creates a channel that can hold up to 10 items
     /// ```
     pub fn new(capacity: usize) -> Self {
@@ -211,7 +235,7 @@ impl<T> BufferChannel<BoundedBufferChannelReader<T>, BoundedBufferChannelWriter<
     }
 
     fn completion(&self) -> StreamCompletion {
-        return self.completion.clone();
+        self.completion.clone()
     }
 }
 
@@ -245,11 +269,16 @@ impl<T> BufferChannelWriter<T> for BoundedBufferChannelWriter<T> {
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BoundedBufferChannel, BufferChannel, BufferChannelWriter};
+    /// # async fn example() {
     /// let channel = BoundedBufferChannel::<i32>::new(1);
-    /// let writer = channel.writer().unwrap();
+    /// let Some(writer) = channel.writer() else {
+    ///     return;
+    /// };
     /// if let Err(e) = writer.write(42).await {
     ///     println!("Failed to write: {}", e);
     /// }
+    /// # }
     /// ```
     async fn write(&self, item: T) -> Result<(), StreamError> {
         self.sender
@@ -294,8 +323,11 @@ impl<T> BufferChannelReader<T> for BoundedBufferChannelReader<T> {
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BoundedBufferChannel, BufferChannel, BufferChannelReader};
     /// let mut channel = BoundedBufferChannel::<i32>::new(1);
-    /// let mut reader = channel.aquire_reader().unwrap();
+    /// let Some(mut reader) = channel.acquire_reader() else {
+    ///     return;
+    /// };
     /// match reader.try_read() {
     ///     Ok(value) => println!("Read value: {}", value),
     ///     Err(e) => println!("Error reading: {}", e),
@@ -321,12 +353,17 @@ impl<T> BufferChannelReader<T> for BoundedBufferChannelReader<T> {
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BoundedBufferChannel, BufferChannel, BufferChannelReader};
+    /// # async fn example() {
     /// let mut channel = BoundedBufferChannel::<i32>::new(1);
-    /// let mut reader = channel.aquire_reader().unwrap();
+    /// let Some(mut reader) = channel.acquire_reader() else {
+    ///     return;
+    /// };
     /// match reader.read().await {
     ///     Ok(value) => println!("Read value: {}", value),
     ///     Err(e) => println!("Error reading: {}", e),
     /// }
+    /// # }
     /// ```
     async fn read(&mut self) -> Result<T, StreamError> {
         tokio::select! {
@@ -399,6 +436,7 @@ impl<T> UnboundedBufferChannel<T> {
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::UnboundedBufferChannel;
     /// let channel = UnboundedBufferChannel::<i32>::new(); // Creates an unbounded channel
     /// ```
     pub fn new() -> Self {
@@ -431,8 +469,11 @@ impl<T> BufferChannel<UnboundedBufferChannelReader<T>, UnboundedBufferChannelWri
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BufferChannel, UnboundedBufferChannel};
     /// let mut channel = UnboundedBufferChannel::<i32>::new();
-    /// let reader = channel.acquire_reader().unwrap();
+    /// let Some(_reader) = channel.acquire_reader() else {
+    ///     return;
+    /// };
     /// ```
     fn acquire_reader(&mut self) -> Option<UnboundedBufferChannelReader<T>> {
         self.receiver.take()
@@ -452,8 +493,11 @@ impl<T> BufferChannel<UnboundedBufferChannelReader<T>, UnboundedBufferChannelWri
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BufferChannel, UnboundedBufferChannel};
     /// let mut channel = UnboundedBufferChannel::<i32>::new();
-    /// let writer = channel.acquire_writer().unwrap();
+    /// let Some(_writer) = channel.acquire_writer() else {
+    ///     return;
+    /// };
     /// ```
     fn acquire_writer(&mut self) -> Option<UnboundedBufferChannelWriter<T>> {
         // lets make a copy of the sender
@@ -475,8 +519,11 @@ impl<T> BufferChannel<UnboundedBufferChannelReader<T>, UnboundedBufferChannelWri
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BufferChannel, UnboundedBufferChannel};
     /// let channel = UnboundedBufferChannel::<i32>::new();
-    /// let writer = channel.writer().unwrap();
+    /// let Some(_writer) = channel.writer() else {
+    ///     return;
+    /// };
     /// ```
     fn writer(&self) -> Option<&UnboundedBufferChannelWriter<T>> {
         self.sender.as_ref()
@@ -490,6 +537,7 @@ impl<T> BufferChannel<UnboundedBufferChannelReader<T>, UnboundedBufferChannelWri
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BufferChannel, UnboundedBufferChannel};
     /// let mut channel = UnboundedBufferChannel::<i32>::new();
     /// channel.close();
     /// ```
@@ -513,12 +561,15 @@ impl<T> BufferChannel<UnboundedBufferChannelReader<T>, UnboundedBufferChannelWri
     /// # Examples
     ///
     /// ```
-    /// let channel = UnboundedBufferChannel::<i32>::new();
+    /// # use kedo_std::{BufferChannel, UnboundedBufferChannel};
+    /// # async fn example() {
+    /// let mut channel = UnboundedBufferChannel::<i32>::new();
     /// let completion = channel.completion();
-    /// tokio::spawn(async move {
-    ///     completion.await.unwrap();
-    ///     println!("Channel was closed");
-    /// });
+    /// channel.close();
+    /// if let Err(e) = completion.await {
+    ///     eprintln!("completion failed: {e}");
+    /// }
+    /// # }
     /// ```
     fn completion(&self) -> StreamCompletion {
         self.completion.clone()
@@ -569,8 +620,11 @@ impl<T> BufferChannelWriter<T> for UnboundedBufferChannelWriter<T> {
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BufferChannel, BufferChannelWriter, UnboundedBufferChannel};
     /// let channel = UnboundedBufferChannel::<i32>::new();
-    /// let writer = channel.writer().unwrap();
+    /// let Some(writer) = channel.writer() else {
+    ///     return;
+    /// };
     /// match writer.try_write(42) {
     ///     Ok(()) => println!("Successfully wrote to channel"),
     ///     Err(e) => println!("Failed to write: {}", e),
@@ -580,8 +634,8 @@ impl<T> BufferChannelWriter<T> for UnboundedBufferChannelWriter<T> {
         self.sender.send(item).map_err(|_| StreamError::Closed)
     }
 
-    async fn write(&self, _: T) -> Result<(), StreamError> {
-        unreachable!("UnboundedBufferChannelWriter does not support async write")
+    async fn write(&self, item: T) -> Result<(), StreamError> {
+        self.try_write(item)
     }
 }
 
@@ -613,8 +667,11 @@ impl<T> BufferChannelReader<T> for UnboundedBufferChannelReader<T> {
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BufferChannel, BufferChannelReader, UnboundedBufferChannel};
     /// let mut channel = UnboundedBufferChannel::<i32>::new();
-    /// let mut reader = channel.aquire_reader().unwrap();
+    /// let Some(mut reader) = channel.acquire_reader() else {
+    ///     return;
+    /// };
     /// match reader.try_read() {
     ///     Ok(value) => println!("Read value: {}", value),
     ///     Err(e) => println!("Error reading: {}", e),
@@ -640,12 +697,17 @@ impl<T> BufferChannelReader<T> for UnboundedBufferChannelReader<T> {
     /// # Examples
     ///
     /// ```
+    /// # use kedo_std::{BufferChannel, BufferChannelReader, UnboundedBufferChannel};
+    /// # async fn example() {
     /// let mut channel = UnboundedBufferChannel::<i32>::new();
-    /// let mut reader = channel.aquire_reader().unwrap();
+    /// let Some(mut reader) = channel.acquire_reader() else {
+    ///     return;
+    /// };
     /// match reader.read().await {
     ///     Ok(value) => println!("Read value: {}", value),
     ///     Err(e) => println!("Error reading: {}", e),
     /// }
+    /// # }
     /// ```
     async fn read(&mut self) -> Result<T, StreamError> {
         self.receiver.recv().await.ok_or(StreamError::Closed)

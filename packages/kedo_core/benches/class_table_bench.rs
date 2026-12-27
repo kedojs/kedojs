@@ -64,8 +64,10 @@ fn bench_class_table_get(c: &mut Criterion) {
                 TypeId::of::<T15>(),
             ];
 
-            for i in 0..count.min(type_ids.len()) {
-                map.insert(type_ids[i], i);
+            for (i, type_id) in
+                type_ids.iter().enumerate().take(count.min(type_ids.len()))
+            {
+                map.insert(*type_id, i);
             }
 
             // Benchmark looking up an existing key

@@ -7,15 +7,22 @@ interface EventFlags {
 const _type = Symbol("[[type]]");
 const _target = Symbol("[[Target]]");
 const _currentTarget = Symbol("[[CurrentTarget]]");
+const _eventPhase = Symbol("[[EventPhase]]");
 const _flags = Symbol("[[Flags]]");
 const _bubbles = Symbol("[[Bubbles]]");
 const _cancelable = Symbol("[[Cancelable]]");
 const _timeStamp = Symbol("[[TimeStamp]]");
 
+enum EventPhase {
+    NONE = 0,
+    AT_TARGET = 2,
+}
+
 class Event {
     [_type]: string;
     [_target]: EventTarget | null = null;
     [_currentTarget]: EventTarget | null = null;
+    [_eventPhase]: EventPhase = EventPhase.NONE;
     [_flags]: EventFlags;
     [_bubbles]: boolean;
     [_cancelable]: boolean;
@@ -56,6 +63,10 @@ class Event {
         return this[_currentTarget];
     }
 
+    get eventPhase(): EventPhase {
+        return this[_eventPhase];
+    }
+
     get cancelable(): boolean {
         return this[_cancelable];
     }
@@ -75,6 +86,7 @@ class Event {
 
 class EventTarget {
     private listeners: Map<string, EventListener[]> = new Map();
+    static uncaughtListenerException = "uncaughtListenerException";
     static uncaghtListernerException = "uncaughtListenerException";
 
     addEventListener(type: string, callback: EventListener) {
@@ -101,7 +113,7 @@ class EventTarget {
 
         const listeners = this.listeners.get(event.type);
         if (!listeners) {
-            if (event.type === EventTarget.uncaghtListernerException) {
+            if (event.type === EventTarget.uncaughtListenerException) {
                 console.error(`Uncaught event listener exception`);
             }
 
@@ -109,25 +121,32 @@ class EventTarget {
         }
 
         event[_target] = this;
+        event[_currentTarget] = this;
+        event[_eventPhase] = EventPhase.AT_TARGET;
 
-        for (const listener of listeners) {
-            try {
-                listener(event);
-            } catch (error) {
-                if (event.type === EventTarget.uncaghtListernerException) {
-                    continue;
+        try {
+            for (const listener of listeners) {
+                try {
+                    listener(event);
+                } catch (error) {
+                    if (event.type === EventTarget.uncaughtListenerException) {
+                        continue;
+                    }
+
+                    const errorEvent = new Event(
+                        EventTarget.uncaughtListenerException,
+                    );
+                    event[_target] = this;
+                    this.dispatchEvent(errorEvent);
                 }
 
-                const errorEvent = new Event(
-                    EventTarget.uncaghtListernerException,
-                );
-                event[_target] = this;
-                this.dispatchEvent(errorEvent);
+                if (event[_flags].stopImmediatePropagation) {
+                    break; // Stop all event propagation and prevent other listeners on this target from being executed
+                }
             }
-
-            if (event[_flags].stopImmediatePropagation) {
-                break; // Stop all event propagation and prevent other listeners on this target from being executed
-            }
+        } finally {
+            event[_currentTarget] = null;
+            event[_eventPhase] = EventPhase.NONE;
         }
 
         return !event.defaultPrevented;

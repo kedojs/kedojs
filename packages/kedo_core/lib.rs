@@ -22,7 +22,7 @@ pub use callback::JsProctectedCallable;
 // state
 pub use class_table::ClassTable;
 pub use proto_table::ProtoTable;
-pub use state::downcast_state;
+pub use state::try_state;
 pub use state::CoreState;
 
 use std::io;
@@ -36,9 +36,6 @@ where
 {
     match spawn_blocking(f).await {
         Ok(res) => res,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::Other,
-            "background task failed",
-        )),
+        Err(_) => Err(io::Error::other("background task failed")),
     }
 }

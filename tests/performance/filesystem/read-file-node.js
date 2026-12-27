@@ -1,21 +1,16 @@
 const { readFileSync, writeFileSync, rmSync } = require("node:fs");
+const dataFile = "tests/filesystem/data.txt";
+const tempFile = (i) => `tests/filesystem/data-${i}.txt`;
 
 for (let i = 0; i < 4000; i++) {
-  const content = readFileSync(
-    "/Users/kcaicedo/Documents/Projects/kedojs/local/examples/fs/data.txt",
-    {
-      encoding: "utf8",
-    },
-  );
+  const output = tempFile(i);
+  const content = readFileSync(dataFile, {
+    encoding: "utf8",
+  });
 
-  writeFileSync(
-    `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/data-${i}.txt`,
-    content,
-  );
+  writeFileSync(output, content);
 
-  rmSync(
-    `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/data-${i}.txt`,
-  );
+  rmSync(output);
 }
 
 console.log("Multiple ReadFileSync test passed.\n");

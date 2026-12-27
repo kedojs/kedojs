@@ -1,17 +1,13 @@
 const encoder = new TextEncoder();
+const dataFile = "tests/filesystem/data.txt";
+const tempFile = (name) => `tests/filesystem/${name}`;
 
 async function readFiles() {
     const random = `${Math.random()}-${Math.random()}-${new Date().getTime()}`;
-    const content = await Deno.readTextFile(
-        "/Users/kcaicedo/Documents/Projects/kedojs/local/examples/fs/data.txt",
-    );
-    await Deno.writeTextFile(
-        `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-${random}.txt`,
-        content,
-    );
-    await Deno.remove(
-        `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-${random}.txt`,
-    );
+    const output = tempFile(`data-${random}.txt`);
+    const content = await Deno.readTextFile(dataFile);
+    await Deno.writeTextFile(output, content);
+    await Deno.remove(output);
 }
 
 async function testServerListen() {

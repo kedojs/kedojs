@@ -1,4 +1,8 @@
-import { isDisturbed, ReadableStream } from "@kedo:int/std/stream";
+import {
+    isDisturbed,
+    ReadableStream,
+    readableStreamTee,
+} from "@kedo:int/std/stream";
 import { TextEncoder } from "./TextDecoder";
 
 const isReadableStream = (object: any): object is ReadableStream =>
@@ -135,6 +139,12 @@ type BodyInit =
     | URLSearchParams
     | ReadableStream;
 
+type BodyData = Uint8Array | ExtractedBody | null;
+type ClonedBody = {
+    original: BodyData;
+    clone: BodyData;
+};
+
 // TODO: this implementation must be optimized
 function extractBody(
     object: BodyInit,
@@ -186,16 +196,73 @@ function extractBody(
     return { body, type };
 }
 
+function isBodyUnusable(body: BodyData): boolean {
+    if (body === null) {
+        return false;
+    }
+
+    if (body instanceof Uint8Array) {
+        return false;
+    }
+
+    if (body.stream === null) {
+        return false;
+    }
+
+    return unusable(body.stream);
+}
+
+function cloneBody(body: BodyData): ClonedBody {
+    if (body === null) {
+        return { original: null, clone: null };
+    }
+
+    if (body instanceof Uint8Array) {
+        return { original: body, clone: body.slice() };
+    }
+
+    if (body.source !== null) {
+        return {
+            original: body,
+            clone: {
+                stream: null,
+                source: body.source.slice(),
+                length: body.length,
+                type: body.type,
+            },
+        };
+    }
+
+    if (body.stream !== null) {
+        const [original, clone] = readableStreamTee(body.stream, true);
+        return {
+            original: {
+                ...body,
+                stream: original,
+                source: null,
+            },
+            clone: {
+                ...body,
+                stream: clone,
+                source: null,
+            },
+        };
+    }
+
+    return { original: body, clone: body };
+}
+
 const mixinBody = (
     input: MixingBodyInput,
     _bodyKey: keyof MixingBodyInput,
     consumed = false,
 ) => {
-    const body = input[_bodyKey] as any as ExtractedBody | null;
-    const innerBody = new InternalBody(
-        body?.stream || body?.source || null,
-        consumed,
-    );
+    const body = input[_bodyKey] as any as BodyData;
+    const innerBodyValue =
+        body instanceof Uint8Array
+            ? body
+            : body?.stream || body?.source || null;
+    const innerBody = new InternalBody(innerBodyValue, consumed);
 
     const mixin = {
         body: {
@@ -211,6 +278,8 @@ const mixinBody = (
             get(): boolean {
                 return innerBody.bodyUsed;
             },
+            configurable: true,
+            enumerable: true,
         },
         arrayBuffer: {
             __proto__: null,
@@ -253,4 +322,4 @@ const mixinBody = (
     Object.defineProperties(input, mixin);
 };
 
-export { extractBody, mixinBody };
+export { cloneBody, extractBody, isBodyUnusable, mixinBody };

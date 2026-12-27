@@ -4,10 +4,14 @@ use bytes::Bytes;
 use hyper::{header::HeaderMap, Uri};
 use std::borrow::Cow;
 
+/// Fetch redirect handling mode stored on outgoing HTTP requests.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RequestRedirect {
+    /// Follow redirects until the configured redirect limit is reached.
     Follow,
+    /// Treat redirects as an error.
     Error,
+    /// Expose redirect responses without following them.
     Manual,
 }
 
@@ -39,9 +43,9 @@ impl From<u8> for RequestRedirect {
     }
 }
 
-impl Into<u8> for &RequestRedirect {
-    fn into(self) -> u8 {
-        match self {
+impl From<&RequestRedirect> for u8 {
+    fn from(value: &RequestRedirect) -> Self {
+        match value {
             RequestRedirect::Follow => 0,
             RequestRedirect::Error => 1,
             RequestRedirect::Manual => 2,
@@ -49,31 +53,44 @@ impl Into<u8> for &RequestRedirect {
     }
 }
 
-/// Body content for HTTP requests
+/// Body content for HTTP requests.
+///
+/// Byte bodies can be cloned and replayed. Stream bodies are one-shot; cloning
+/// them intentionally produces an empty stream marker through `Clone`, while
+/// `TryClone` returns `None` so redirect/retry code can reject non-replayable
+/// bodies.
 #[derive(Debug)]
 pub enum RequestBody {
+    /// No request body.
     None,
+    /// Owned, replayable bytes.
     Bytes(Bytes),
+    /// One-shot decoded stream, or `None` after the stream has been consumed.
     Stream(Option<StreamDecoder>),
 }
 
 impl RequestBody {
+    /// Return whether this body is empty.
     pub fn is_none(&self) -> bool {
         matches!(self, RequestBody::None)
     }
 
+    /// Return whether this body owns replayable bytes.
     pub fn is_bytes(&self) -> bool {
         matches!(self, RequestBody::Bytes(_))
     }
 
+    /// Return whether this body is a one-shot stream slot.
     pub fn is_stream(&self) -> bool {
         matches!(self, RequestBody::Stream(_))
     }
 
+    /// Return whether this body was a stream slot that has already been taken.
     pub fn is_none_stream(&self) -> bool {
         matches!(self, RequestBody::Stream(None))
     }
 
+    /// Take the body, replacing this value with `RequestBody::None`.
     pub fn take(&mut self) -> Self {
         std::mem::replace(self, RequestBody::None)
     }
@@ -99,10 +116,14 @@ impl Clone for RequestBody {
     }
 }
 
-/// A unified HTTP request representation used by both client and server
+/// A unified HTTP request representation used by both client and server.
 ///
 /// This struct represents both outgoing requests (client) via `Fetch` API
 /// and incoming requests (server) via `Server` API.
+///
+/// Incoming Hyper bodies remain in `stream` until first body access. `body_mut`
+/// and `take_body` convert the stream into a `RequestBody::Stream` exactly once
+/// and choose a decoder from the request headers.
 #[derive(Debug)]
 pub struct HttpRequest {
     /// HTTP method (GET, POST, etc.)
@@ -188,8 +209,7 @@ impl HttpRequest {
     }
 
     pub fn body_mut(&mut self) -> &mut RequestBody {
-        if self.stream.is_some() {
-            let stream = self.stream.take().unwrap();
+        if let Some(stream) = self.stream.take() {
             self.body = RequestBody::Stream(Some(StreamDecoder::detect_encoding(
                 stream,
                 &self.headers,
@@ -207,15 +227,13 @@ impl HttpRequest {
         }
 
         // For incoming requests
-        let stream = self.stream.take();
-        if stream.is_none() {
-            return RequestBody::None;
+        match self.stream.take() {
+            Some(stream) => RequestBody::Stream(Some(StreamDecoder::detect_encoding(
+                stream,
+                &self.headers,
+            ))),
+            None => RequestBody::None,
         }
-
-        RequestBody::Stream(Some(StreamDecoder::detect_encoding(
-            stream.unwrap(),
-            &self.headers,
-        )))
     }
 
     /// Check if the request has a body stream
@@ -239,6 +257,11 @@ impl TryClone for HttpRequest {
     }
 }
 
+/// Builder for outgoing `HttpRequest` values.
+///
+/// The builder defaults to `GET`, `/`, keep-alive enabled, redirect follow, no
+/// body, and empty headers. `build` is fallible to preserve room for stricter
+/// validation as the Fetch implementation hardens.
 #[derive(Debug)]
 pub struct HttpRequestBuilder {
     method: Option<Cow<'static, str>>,
@@ -324,6 +347,12 @@ impl HttpRequestBuilder {
     }
 }
 
+impl Default for HttpRequestBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::buffer_channel::BufferChannel;
@@ -351,7 +380,7 @@ mod tests {
             request.headers().get("Content-Type").unwrap(),
             "application/json"
         );
-        assert_eq!(matches!(request.take_body(), RequestBody::None), true);
+        assert!(matches!(request.take_body(), RequestBody::None));
     }
 
     #[test]
@@ -374,8 +403,8 @@ mod tests {
         );
 
         let body = request.take_body();
-        assert_eq!(body.is_bytes(), true);
-        assert_eq!(body.is_stream(), false);
+        assert!(body.is_bytes());
+        assert!(!body.is_stream());
 
         if let RequestBody::Bytes(buffer) = body {
             assert_eq!(buffer, Bytes::from(vec![1, 2, 3, 4]));
@@ -417,8 +446,8 @@ mod tests {
         );
 
         let body = request.take_body();
-        assert_eq!(body.is_bytes(), false);
-        assert_eq!(body.is_stream(), true);
+        assert!(!body.is_bytes());
+        assert!(body.is_stream());
 
         if let RequestBody::Stream(Some(mut stream)) = body {
             let buffer = stream.next().await.unwrap().unwrap();

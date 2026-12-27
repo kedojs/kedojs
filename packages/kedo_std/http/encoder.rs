@@ -13,11 +13,16 @@ use std::pin::Pin;
 use tokio_util::codec::{BytesCodec, FramedRead};
 use tokio_util::io::StreamReader;
 
+/// Content encoding KedoJS can apply to internally generated HTTP bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderType {
+    /// gzip compression.
     Gzip,
+    /// Brotli compression.
     Brotli,
+    /// Zstandard compression.
     Zstd,
+    /// zlib/deflate compression.
     Deflate,
 }
 
@@ -35,6 +40,11 @@ impl TryFrom<&str> for EncoderType {
     }
 }
 
+/// HTTP body encoder stream for server responses produced by KedoJS.
+///
+/// The encoder owns an `InternalBodyStream` and emits Hyper data frames.
+/// Encoding selection is based on the request `Accept-Encoding` header. If no
+/// supported encoding is selected, bytes pass through unchanged.
 #[derive(Debug)]
 pub struct StreamEncoder {
     inner: Inner,
@@ -42,10 +52,12 @@ pub struct StreamEncoder {
 }
 
 impl StreamEncoder {
+    /// Return the active encoder type, or `None` for plain output.
     pub fn encoding(&self) -> Option<EncoderType> {
         self.encoder_type
     }
 
+    /// Encode the internal stream with gzip.
     pub fn gzip(stream: InternalBodyStream) -> Self {
         Self {
             inner: Inner::Gzip(Box::pin(FramedRead::new(
@@ -56,6 +68,7 @@ impl StreamEncoder {
         }
     }
 
+    /// Encode the internal stream with Brotli.
     pub fn brotli(stream: InternalBodyStream) -> Self {
         Self {
             inner: Inner::Brotli(Box::pin(FramedRead::new(
@@ -66,6 +79,7 @@ impl StreamEncoder {
         }
     }
 
+    /// Encode the internal stream with Zstandard.
     pub fn zstd(stream: InternalBodyStream) -> Self {
         Self {
             inner: Inner::Zstd(Box::pin(FramedRead::new(
@@ -76,6 +90,7 @@ impl StreamEncoder {
         }
     }
 
+    /// Encode the internal stream with zlib/deflate.
     pub fn deflate(stream: InternalBodyStream) -> Self {
         Self {
             inner: Inner::Deflate(Box::pin(FramedRead::new(
@@ -86,6 +101,7 @@ impl StreamEncoder {
         }
     }
 
+    /// Pass the internal stream through without encoding.
     pub fn plain(stream: InternalBodyStream) -> Self {
         Self {
             inner: Inner::Plain(stream),
@@ -93,14 +109,7 @@ impl StreamEncoder {
         }
     }
 
-    /// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept-Encoding
-    /// Weighted Accept-Encoding values
-    /// The following header shows Accept-Encoding preferences using a quality value
-    /// between 0 (lowest priority) and 1 (highest-priority).
-    /// Brotli compression is weighted at 1.0, making br the client's first choice,
-    /// followed by gzip at 0.8 priority, and then any other content encoding at 0.1:
-    /// HTTP
-    /// Accept-Encoding: br;q=1.0, gzip;q=0.8, *;q=0.1ƒ
+    /// Select an encoder for an internal stream from `Accept-Encoding`.
     fn detect_encoding(headers: &hyper::HeaderMap) -> Option<EncoderType> {
         let accept_encodings = headers.get_all(ACCEPT_ENCODING.as_str());
 
@@ -140,6 +149,7 @@ impl StreamEncoder {
         best_encoding
     }
 
+    /// Build an encoder selected from the supplied headers.
     pub fn detect(stream: InternalBodyStream, headers: &hyper::HeaderMap) -> Self {
         match Self::detect_encoding(headers) {
             Some(EncoderType::Gzip) => Self::gzip(stream),
@@ -171,73 +181,59 @@ impl Stream for StreamEncoder {
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = std::pin::Pin::into_inner(self);
 
-        loop {
-            break match this.inner {
-                Inner::Gzip(ref mut decoder) => {
-                    match ready!(Pin::new(decoder).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk.freeze()),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
+        match this.inner {
+            Inner::Gzip(ref mut decoder) => match ready!(Pin::new(decoder).poll_next(cx))
+            {
+                Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
+                    hyper::body::Frame::data(chunk.freeze()),
+                ))),
+                Some(Err(e)) => std::task::Poll::Ready(Some(Err(FetchError::from(e)))),
+                None => std::task::Poll::Ready(None),
+            },
+            Inner::Brotli(ref mut decoder) => {
+                match ready!(Pin::new(decoder).poll_next(cx)) {
+                    Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
+                        hyper::body::Frame::data(chunk.freeze()),
+                    ))),
+                    Some(Err(e)) => {
+                        std::task::Poll::Ready(Some(Err(FetchError::from(e))))
                     }
+                    None => std::task::Poll::Ready(None),
                 }
-                Inner::Brotli(ref mut decoder) => {
-                    match ready!(Pin::new(decoder).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk.freeze()),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
+            }
+            Inner::Zstd(ref mut decoder) => match ready!(Pin::new(decoder).poll_next(cx))
+            {
+                Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
+                    hyper::body::Frame::data(chunk.freeze()),
+                ))),
+                Some(Err(e)) => std::task::Poll::Ready(Some(Err(FetchError::from(e)))),
+                None => std::task::Poll::Ready(None),
+            },
+            Inner::Deflate(ref mut decoder) => {
+                match ready!(Pin::new(decoder).poll_next(cx)) {
+                    Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
+                        hyper::body::Frame::data(chunk.freeze()),
+                    ))),
+                    Some(Err(e)) => {
+                        std::task::Poll::Ready(Some(Err(FetchError::from(e))))
                     }
+                    None => std::task::Poll::Ready(None),
                 }
-                Inner::Zstd(ref mut decoder) => {
-                    match ready!(Pin::new(decoder).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk.freeze()),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
+            }
+            Inner::Plain(ref mut stream) => {
+                match ready!(Pin::new(stream).poll_next(cx)) {
+                    Some(Ok(chunk)) => {
+                        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
                     }
+                    Some(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
+                    None => std::task::Poll::Ready(None),
                 }
-                Inner::Deflate(ref mut decoder) => {
-                    match ready!(Pin::new(decoder).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk.freeze()),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
-                    }
-                }
-                Inner::Plain(ref mut stream) => {
-                    match ready!(Pin::new(stream).poll_next(cx)) {
-                        Some(Ok(chunk)) => std::task::Poll::Ready(Some(Ok(
-                            hyper::body::Frame::data(chunk),
-                        ))),
-                        Some(Err(e)) => {
-                            std::task::Poll::Ready(Some(Err(FetchError::from(e))))
-                        }
-                        None => std::task::Poll::Ready(None),
-                    }
-                }
-            };
+            }
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        match &self.inner {
-            // Inner::Plain(stream) => stream.size_hint(),
-            // Default::default(),
-            _ => Default::default(),
-        }
+        Default::default()
     }
 }
 
@@ -271,7 +267,7 @@ mod tests {
             sender.try_write(vec![i]).unwrap();
         }
         let encoder = StreamEncoder::plain(InternalBodyStream::new(
-            stream.acquire_reader().take().unwrap(),
+            stream.acquire_reader().unwrap(),
         ));
         stream.close();
 

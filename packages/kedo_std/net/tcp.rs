@@ -5,7 +5,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
 
-/// Options for configuring TCP sockets
+/// Options for configuring TCP sockets.
+///
+/// These options are applied when binding listeners and creating outbound
+/// connections. Accepted streams also receive the listener's `nodelay` setting.
 #[derive(Debug, Clone)]
 pub struct TcpOptions {
     ttl: Option<u32>,
@@ -56,7 +59,11 @@ impl Default for TcpOptions {
     }
 }
 
-/// A TCP socket server
+/// Async TCP listener wrapper used by HTTP and future TCP APIs.
+///
+/// The listener owns the Tokio socket and the options used for accepted
+/// streams. It can be used directly through `accept` or polled as a stream of
+/// accepted connections.
 #[derive(Debug)]
 pub struct TcpListener {
     listener: TokioTcpListener,
@@ -126,16 +133,27 @@ impl Stream for TcpListener {
     }
 }
 
+/// Owned TCP connection wrapper.
+///
+/// The wrapper currently exposes the underlying Tokio stream directly so the
+/// higher-level runtime code can integrate it with protocol-specific readers
+/// and writers.
 pub struct TcpConnection {
     pub stream: TcpStream,
 }
 
 impl TcpConnection {
-    /// Create a new TCP connection with the given options
+    /// Wrap an already connected Tokio TCP stream.
     pub fn new(stream: TcpStream) -> Self {
         Self { stream }
     }
 
+    /// Connect to a remote address with the supplied socket options.
+    ///
+    /// # Errors
+    ///
+    /// Returns socket creation, option application, connection, or TTL errors
+    /// from Tokio/std networking APIs.
     pub async fn connect(addr: SocketAddr, options: TcpOptions) -> io::Result<Self> {
         let socket = if addr.is_ipv4() {
             tokio::net::TcpSocket::new_v4()?
@@ -153,7 +171,7 @@ impl TcpConnection {
             stream.set_ttl(ttl)?;
         }
 
-        return Ok(Self { stream });
+        Ok(Self { stream })
     }
 }
 
@@ -179,9 +197,9 @@ mod tests {
             .keepalive(false);
 
         assert_eq!(options.ttl, Some(128));
-        assert_eq!(options.nodelay, false);
-        assert_eq!(options.reuse_addr, true);
-        assert_eq!(options.keepalive, false);
+        assert!(!options.nodelay);
+        assert!(options.reuse_addr);
+        assert!(!options.keepalive);
     }
 
     #[tokio::test]

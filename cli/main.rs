@@ -10,10 +10,17 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 
 const STD_INDEX: &str = include_str!("../build/@std/dist/index.js");
 
+fn js_error_message(error: &rust_jsc::JSError) -> String {
+    error
+        .message()
+        .map(|message| message.to_string())
+        .unwrap_or_else(|_| "<unprintable JavaScript error>".to_string())
+}
+
 #[derive(Parser)]
 #[command(name = "Kedo")]
 #[command(
-    version = "0.0.1",
+    version,
     about = "Kedo",
     long_about = "Kedo is a JavaScript runtime written in Rust and powered by JavaScriptCore"
 )]
@@ -69,7 +76,7 @@ enum Commands {
     },
 }
 
-fn create_tokio_runtime() -> tokio::runtime::Runtime {
+fn create_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_io()
         .enable_time()
@@ -78,7 +85,6 @@ fn create_tokio_runtime() -> tokio::runtime::Runtime {
         .global_queue_interval(31)
         .max_blocking_threads(8)
         .build()
-        .unwrap()
 }
 
 fn main() {
@@ -93,7 +99,16 @@ fn main() {
                 println!("Strict mode enabled");
             }
 
-            let mut runtime = Runtime::new();
+            let mut runtime = match Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!(
+                        "Failed to initialize runtime: {}",
+                        js_error_message(&error)
+                    );
+                    std::process::exit(1);
+                }
+            };
             runtime.add_loader(std_loader::StdModuleLoader::default());
             // Load the standard library
             let result =
@@ -101,18 +116,34 @@ fn main() {
             match result {
                 Ok(_) => {}
                 Err(e) => {
-                    println!("Error: {}", e.message().unwrap());
+                    eprintln!("Error: {}", js_error_message(&e));
+                    std::process::exit(1);
                 }
             }
 
-            create_tokio_runtime().block_on(async {
+            let tokio_runtime = match create_tokio_runtime() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("Failed to create Tokio runtime: {error}");
+                    std::process::exit(1);
+                }
+            };
+
+            tokio_runtime.block_on(async {
                 let result = runtime.evaluate_module(file);
                 match result {
                     Ok(_) => {
-                        runtime.idle().await;
+                        if let Err(error) = runtime.idle().await {
+                            eprintln!(
+                                "Error in event loop: {}",
+                                js_error_message(&error)
+                            );
+                            std::process::exit(1);
+                        }
                     }
                     Err(e) => {
-                        println!("Error CLI: {}", e.message().unwrap());
+                        eprintln!("Error CLI: {}", js_error_message(&e));
+                        std::process::exit(1);
                     }
                 }
             });

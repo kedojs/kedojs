@@ -38,16 +38,6 @@ pub struct SuiteResult {
     pub suites: Vec<SuiteResult>,
 }
 
-impl SuiteResult {
-    pub fn new(name: String) -> Self {
-        Self {
-            name,
-            tests: Vec::new(),
-            suites: Vec::new(),
-        }
-    }
-}
-
 /// Summary of a full test file execution
 #[derive(Debug, Default)]
 pub struct TestSummary {

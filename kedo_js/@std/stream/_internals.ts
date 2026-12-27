@@ -13,6 +13,7 @@ export {
     ReadableStreamDefaultController,
     ReadableStreamDefaultReader,
     readableStreamEnqueue,
+    readableStreamTee,
     readableStreamResource,
 } from "./Readable";
 

@@ -1,14 +1,11 @@
+const dataFile = "tests/filesystem/data.txt";
+const tempFile = (i) => `tests/filesystem/data-${i}.txt`;
+
 async function readFiles(i) {
-  const content = await Deno.readTextFile(
-    "/Users/kcaicedo/Documents/Projects/kedojs/local/examples/fs/data.txt",
-  );
-  await Deno.writeTextFile(
-    `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-${i}.txt`,
-    content,
-  );
-  await Deno.remove(
-    `/Users/kcaicedo/Documents/Projects/kedojs/local/examples/mocks/data-${i}.txt`,
-  );
+  const output = tempFile(i);
+  const content = await Deno.readTextFile(dataFile);
+  await Deno.writeTextFile(output, content);
+  await Deno.remove(output);
 }
 
 const promises = [];

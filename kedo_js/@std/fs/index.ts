@@ -44,7 +44,7 @@ function writeFileSync(path: string, data: string): void {
     return op_fs_write_file_sync(path, data);
 }
 
-function removeSync(path: string, recursive: boolean): void {
+function removeSync(path: string, recursive: boolean = false): void {
     return op_fs_remove_sync(path, recursive);
 }
 
@@ -56,7 +56,7 @@ function writeFile(path: string, data: string): Promise<void> {
     return asyncOp(op_fs_write_file, path, data);
 }
 
-function readDir(path: string): Promise<DirEntry> {
+function readDir(path: string): Promise<DirEntry[]> {
     return asyncOp(op_fs_read_dir, path);
 }
 
@@ -72,3 +72,14 @@ Kedo.readFile = readFile;
 Kedo.writeFile = writeFile;
 Kedo.readDir = readDir;
 Kedo.remove = remove;
+
+export {
+    readDir,
+    readDirSync,
+    readFile,
+    readFileSync,
+    remove,
+    removeSync,
+    writeFile,
+    writeFileSync,
+};

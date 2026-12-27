@@ -11,9 +11,10 @@ use hyper::header::{
     HeaderValue, AUTHORIZATION, COOKIE, LOCATION, PROXY_AUTHORIZATION, WWW_AUTHENTICATE,
 };
 use hyper::{Method, Request, StatusCode, Uri};
-use hyper_tls::HttpsConnector;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::ResponseFuture;
-use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use std::error::Error;
 use std::fmt::Debug;
@@ -47,7 +48,7 @@ impl TryFrom<&mut HttpRequest> for Request<HttpBody> {
             fetch_request
                 .headers_mut()
                 .append(AUTHORIZATION.as_str(), HeaderValue::from_str(&basic_auth)?);
-            uri = remove_credentials(&uri);
+            uri = remove_credentials(&uri)?;
         }
 
         let builder = Request::builder().method(fetch_request.method()).uri(uri);
@@ -126,7 +127,7 @@ impl Future for PendingRequest {
                 let location = location_header.to_str().map_err(FetchError::from)?;
                 let new_uri = self
                     .client
-                    .resolve_redirect(&self.fetch_request.uri(), location)
+                    .resolve_redirect(self.fetch_request.uri(), location)
                     .map_err(|error| FetchError {
                         message: error.to_string(),
                         inner: None,
@@ -189,23 +190,23 @@ impl Future for PendingRequest {
 }
 
 impl FetchClient {
-    pub fn new() -> Self {
-        // TODO: enable this by feature flag
-        let tls_connector = tokio_native_tls::native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true)
-            .build()
-            .expect("Failed to create TLS connector")
-            .into();
-
-        let mut http_connector = HttpConnector::new();
-        http_connector.enforce_http(false);
-        let https = HttpsConnector::from((http_connector, tls_connector));
+    pub fn new() -> Result<Self, FetchError> {
+        let https = HttpsConnectorBuilder::new()
+            .with_native_roots()
+            .map_err(|error| {
+                FetchError::with_error(
+                    "Failed to load native TLS root certificates",
+                    error,
+                )
+            })?
+            .https_or_http()
+            .enable_http1()
+            .build();
         let hyper = Client::builder(TokioExecutor::new()).build(https);
-        FetchClient {
+        Ok(FetchClient {
             hyper,
             max_redirects: 20,
-        }
+        })
     }
 
     pub fn execute(
@@ -324,7 +325,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_client() {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut headers = hyper::header::HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         let request = HttpRequestBuilder::new()
@@ -339,7 +340,7 @@ mod tests {
         assert_eq!(response.status(), 200);
         assert_eq!(response.status().canonical_reason().unwrap(), "OK");
         assert_eq!(response.urls()[0], "https://httpbin.org/get");
-        assert_eq!(response.is_aborted(), false);
+        assert!(!response.is_aborted());
 
         let body = match response.take_body() {
             ResponseBody::DecodedStream(stream) => stream,
@@ -359,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_redirect() {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut headers = hyper::header::HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         let request = HttpRequestBuilder::new()
@@ -394,7 +395,7 @@ mod tests {
         assert_eq!(response.urls()[0], "http://localhost:3000");
         assert_eq!(response.urls()[1], "http://localhost:3000/1");
         assert_eq!(response.urls()[2], "http://localhost:3000/2");
-        assert_eq!(response.is_aborted(), false);
+        assert!(!response.is_aborted());
 
         let body = match response.take_body() {
             ResponseBody::DecodedStream(stream) => stream,
@@ -411,7 +412,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_redirect_with_stream_body() {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut internal_stream = UnboundedBufferChannel::new();
         let sender = internal_stream.writer().unwrap();
         sender.try_write(vec![1, 2, 3, 4]).unwrap();
@@ -457,7 +458,7 @@ mod tests {
                 "http://localhost:3001/2"
             ]
         );
-        assert_eq!(response.is_aborted(), false);
+        assert!(!response.is_aborted());
 
         let body = match response.take_body() {
             ResponseBody::DecodedStream(stream) => stream,
@@ -474,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_redirect_with_stream_error() {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut internal_stream = UnboundedBufferChannel::new();
         let sender = internal_stream.writer().unwrap();
         sender.try_write(vec![1, 2, 3, 4]).unwrap();
@@ -522,7 +523,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_too_many_redirects() {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut headers = hyper::header::HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         headers.insert("X-Redirect-Status", HeaderValue::from_static("301"));
@@ -578,7 +579,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_basic_auth() {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut headers = hyper::header::HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         let request = HttpRequestBuilder::new()
@@ -609,7 +610,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_basic_auth_fail() {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut headers = hyper::header::HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         let request = HttpRequestBuilder::new()
@@ -676,7 +677,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_decompression() {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut headers = hyper::header::HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         let request = HttpRequestBuilder::new()
@@ -691,7 +692,7 @@ mod tests {
         assert_eq!(response.status(), 200);
         assert_eq!(response.status().canonical_reason().unwrap(), "OK");
         assert_eq!(response.urls()[0], "https://httpbin.org/gzip");
-        assert_eq!(response.is_aborted(), false);
+        assert!(!response.is_aborted());
 
         let body = match response.take_body() {
             ResponseBody::DecodedStream(stream) => stream,
@@ -704,12 +705,12 @@ mod tests {
         }
         let body = String::from_utf8(buffer).unwrap();
         assert!(body.contains("gzipped"));
-        assert!(body.len() > 0);
+        assert!(!body.is_empty());
     }
 
     #[tokio::test]
     async fn test_fetch_network_error() {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut headers = hyper::header::HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("application/json"));
         let request = HttpRequestBuilder::new()

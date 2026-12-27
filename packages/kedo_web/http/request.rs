@@ -1,50 +1,52 @@
 use super::headers::HeadersMapExt;
 use crate::DecodedStreamResource;
 use bytes::Bytes;
-use kedo_core::{define_exports, downcast_state};
+use kedo_core::{define_exports, try_state};
 use kedo_macros::js_class;
 use kedo_std::{
     BufferChannel, FetchError, HttpRequest, HttpRequestBuilder, HttpRequestEvent,
     IncomingBodyStream, RequestBody, RequestRedirect, StreamDecoder,
     UnboundedBufferChannel,
 };
-use kedo_utils::{downcast_ref, downcast_ref_mut};
+use kedo_utils::{downcast_ref, downcast_ref_mut, uint8_array_from_bytes};
 use rust_jsc::{
-    callback, JSArray, JSContext, JSError, JSObject, JSResult, JSTypedArray, JSValue,
+    callback, CallbackContext, JSArray, JSContext, JSError, JSObject, JSResult,
+    JSTypedArray, JSValue,
 };
-use std::mem::ManuallyDrop;
 
+/// Converts JavaScript request-like values into native HTTP requests.
 pub trait HttpRequestExt {
+    /// Builds a native request from a JavaScript request object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JavaScript error when required request fields are missing or
+    /// invalid.
     fn from_value(value: &JSValue, ctx: &JSContext) -> JSResult<HttpRequest>;
     #[allow(unused)]
+    /// Builds a native request from an incoming HTTP request event.
     fn from_event(value: HttpRequestEvent) -> Result<HttpRequest, FetchError>;
 }
 
 impl HttpRequestExt for HttpRequest {
     fn from_value(value: &JSValue, ctx: &JSContext) -> JSResult<HttpRequest> {
         if !value.is_object() {
-            return Err(JSError::new_typ(&ctx, "Request must be an object")?);
+            return Err(JSError::new_typ(ctx, "Request must be an object")?);
         }
 
         let request = value.as_object()?;
         let method = request.get_property("method")?.as_string()?.to_string();
         let url = request.get_property("url")?.as_string()?.to_string();
-        let redirect = request
-            .get_property("redirect")
-            .and_then(|v| Ok(RequestRedirect::from(v.as_number()? as u8)))
-            .unwrap_or(RequestRedirect::Follow);
-        let keep_alive = request
-            .get_property("keep_alive")
-            .and_then(|v| Ok(v.as_boolean()))
-            .unwrap_or(false);
+        let redirect = redirect_from_object(&request, ctx)?;
+        let keep_alive = keep_alive_from_object(&request, ctx)?;
         let uri = match url.parse::<hyper::Uri>() {
             Ok(uri) => uri,
-            Err(_) => return Err(JSError::new_typ(&ctx, "Invalid URL")?),
+            Err(_) => return Err(JSError::new_typ(ctx, "Invalid URL")?),
         };
         let header_list = request.get_property("header_list")?.as_object()?;
 
-        let headers = hyper::HeaderMap::from_array(JSArray::new(header_list))?;
-        let body = RequestBody::from_object(&request)?;
+        let headers = hyper::HeaderMap::from_array(ctx, JSArray::new(header_list))?;
+        let body = RequestBody::from_object(ctx, &request)?;
         let request = match HttpRequestBuilder::new()
             .method(method)
             .uri(uri)
@@ -55,7 +57,7 @@ impl HttpRequestExt for HttpRequest {
             .build()
         {
             Ok(request) => request,
-            Err(_) => return Err(JSError::new_typ(&ctx, "Invalid request")?),
+            Err(_) => return Err(JSError::new_typ(ctx, "Invalid request")?),
         };
 
         Ok(request)
@@ -91,9 +93,75 @@ impl HttpRequestExt for HttpRequest {
     }
 }
 
+fn redirect_from_object(
+    request: &JSObject,
+    ctx: &JSContext,
+) -> JSResult<RequestRedirect> {
+    let redirect = request.get_property("redirect")?;
+    if redirect.is_undefined() || redirect.is_null() {
+        return Ok(RequestRedirect::Follow);
+    }
+
+    if !redirect.is_number() {
+        return Err(JSError::new_typ(
+            ctx,
+            "Request redirect must be 0 (follow), 1 (error), or 2 (manual)",
+        )?);
+    }
+
+    let redirect = redirect.as_number()?;
+    if !redirect.is_finite()
+        || redirect.fract() != 0.0
+        || !(0.0..=2.0).contains(&redirect)
+    {
+        return Err(JSError::new_typ(
+            ctx,
+            "Request redirect must be 0 (follow), 1 (error), or 2 (manual)",
+        )?);
+    }
+
+    match redirect as u8 {
+        0 => Ok(RequestRedirect::Follow),
+        1 => Ok(RequestRedirect::Error),
+        2 => Ok(RequestRedirect::Manual),
+        _ => Err(JSError::new_typ(
+            ctx,
+            "Request redirect must be 0 (follow), 1 (error), or 2 (manual)",
+        )?),
+    }
+}
+
+fn keep_alive_from_object(request: &JSObject, ctx: &JSContext) -> JSResult<bool> {
+    let keep_alive = request.get_property("keep_alive")?;
+    if keep_alive.is_undefined() || keep_alive.is_null() {
+        return Ok(false);
+    }
+
+    if !keep_alive.is_boolean() {
+        return Err(JSError::new_typ(
+            ctx,
+            "Request keep_alive must be a boolean",
+        )?);
+    }
+
+    Ok(keep_alive.as_boolean())
+}
+
+/// Converts native request bodies to and from JavaScript-visible body objects.
 pub trait RequestBodyExt {
+    /// Converts a native request body into a JavaScript object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JavaScript error if object or typed-array construction fails.
     fn to_object(self, ctx: &JSContext) -> JSResult<Option<JSObject>>;
-    fn from_object(obj: &JSObject) -> Result<RequestBody, JSError>;
+    /// Converts a JavaScript body object into a native request body.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JavaScript error when typed-array extraction or stream access
+    /// fails.
+    fn from_object(ctx: &JSContext, obj: &JSObject) -> Result<RequestBody, JSError>;
 }
 
 impl RequestBodyExt for RequestBody {
@@ -101,20 +169,20 @@ impl RequestBodyExt for RequestBody {
         match self {
             RequestBody::None => Ok(None),
             RequestBody::Bytes(bytes) => {
-                let mut bytes: ManuallyDrop<Vec<u8>> = ManuallyDrop::new(bytes.to_vec());
-                let buffer = JSTypedArray::with_bytes(
-                    ctx,
-                    bytes.as_mut_slice(),
-                    rust_jsc::JSTypedArrayType::Uint8Array,
-                )?;
+                let buffer = uint8_array_from_bytes(ctx, bytes.to_vec())?;
                 Ok(Some(buffer.into()))
             }
             RequestBody::Stream(Some(stream)) => {
-                let state = downcast_state(ctx);
-                let class = state
-                    .classes()
-                    .get::<DecodedStreamResource>()
-                    .expect("DecodedStreamResource class not found");
+                let state = try_state(ctx)?;
+                let class = match state.classes().get::<DecodedStreamResource>() {
+                    Some(class) => class,
+                    None => {
+                        return Err(JSError::new_typ(
+                            ctx,
+                            "DecodedStreamResource class not found",
+                        )?)
+                    }
+                };
 
                 let body_object = class.object::<StreamDecoder>(ctx, Some(stream));
                 Ok(Some(body_object))
@@ -123,63 +191,73 @@ impl RequestBodyExt for RequestBody {
         }
     }
 
-    fn from_object(obj: &JSObject) -> Result<RequestBody, JSError> {
+    fn from_object(ctx: &JSContext, obj: &JSObject) -> Result<RequestBody, JSError> {
         if obj.has_property("source") {
             let source = obj.get_property("source")?.as_object()?;
             let buffer = JSTypedArray::from(source);
             Ok(RequestBody::Bytes(Bytes::from(buffer.as_vec()?)))
         } else if obj.has_property("stream") {
-            // SAFETY: acquire_reader requires &mut self.
             let stream_obj = obj.get_property("stream")?.as_object()?;
-            let stream = unsafe {
-                downcast_ref_mut::<UnboundedBufferChannel<Vec<u8>>>(&stream_obj)
+            let mut stream =
+                match downcast_ref_mut::<UnboundedBufferChannel<Vec<u8>>>(&stream_obj) {
+                    Some(stream) => stream,
+                    None => {
+                        return Err(JSError::new_typ(
+                            ctx,
+                            "Request body stream must be a readable stream resource",
+                        )?)
+                    }
+                };
+            let reader = match stream.acquire_reader() {
+                Some(reader) => reader,
+                None => {
+                    return Err(JSError::new_typ(
+                        ctx,
+                        "Request body stream is already locked",
+                    )?)
+                }
             };
-            Ok(stream
-                .map(|s| {
-                    RequestBody::Stream(
-                        s.acquire_reader().map(StreamDecoder::internal_stream),
-                    )
-                })
-                .unwrap_or(RequestBody::None))
+            Ok(RequestBody::Stream(Some(StreamDecoder::internal_stream(
+                reader,
+            ))))
         } else {
             Ok(RequestBody::None)
         }
     }
 }
 
+/// JavaScript-visible fetch request resource.
+///
+/// The private data is an owned native `HttpRequest`. It is used for the fetch
+/// API surface and must stay on the JavaScript thread.
 #[js_class(
     resource = HttpRequest,
 )]
 pub struct FetchRequestResource {}
 
+/// JavaScript-visible HTTP request resource for server request events.
+///
+/// The private data is an owned native `HttpRequest` created from an incoming
+/// request event. Body streams are converted into internal decoded stream
+/// resources when exposed to JavaScript.
 #[js_class(
     resource = HttpRequest,
 )]
 pub struct HttpRequestResource {}
 
 #[callback]
-fn op_http_request_method(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
-    request: JSObject,
-) -> JSResult<JSValue> {
+fn op_http_request_method(ctx: CallbackContext, request: JSObject) -> JSResult<String> {
     let client = downcast_ref::<HttpRequest>(&request);
     let method = match client {
         Some(client) => client.method().to_string(),
         None => return Err(JSError::new_typ(&ctx, "[Op:Method] Invalid request")?),
     };
 
-    Ok(JSValue::string(&ctx, method))
+    Ok(method)
 }
 
 #[callback]
-fn op_http_request_uri(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
-    request: JSObject,
-) -> JSResult<JSValue> {
+fn op_http_request_uri(ctx: CallbackContext, request: JSObject) -> JSResult<String> {
     let client = downcast_ref::<HttpRequest>(&request);
     let uri = match client {
         Some(client) => client.uri().to_string(),
@@ -188,22 +266,17 @@ fn op_http_request_uri(
 
     // if doesn't have authority, and scheme add them
     if !uri.contains("://") {
-        return Ok(JSValue::string(&ctx, format!("http://localhost{}", uri)));
+        return Ok(format!("http://localhost{}", uri));
     }
 
-    Ok(JSValue::string(&ctx, uri))
+    Ok(uri)
 }
 
 #[callback]
-fn op_http_request_headers(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
-    request: JSObject,
-) -> JSResult<JSValue> {
+fn op_http_request_headers(ctx: CallbackContext, request: JSObject) -> JSResult<JSValue> {
     let client = downcast_ref::<HttpRequest>(&request);
     let headers = match client {
-        Some(client) => client.headers().into_value(&ctx)?,
+        Some(client) => client.headers().to_value(&ctx)?,
         None => return Err(JSError::new_typ(&ctx, "[Op:Headers] Invalid request")?),
     };
 
@@ -211,44 +284,32 @@ fn op_http_request_headers(
 }
 
 #[callback]
-fn op_http_request_keep_alive(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
-    request: JSObject,
-) -> JSResult<JSValue> {
+fn op_http_request_keep_alive(ctx: CallbackContext, request: JSObject) -> JSResult<bool> {
     let client = downcast_ref::<HttpRequest>(&request);
     let keep_alive = match client {
         Some(client) => client.keep_alive(),
         None => return Err(JSError::new_typ(&ctx, "[Op:KeepAlive] Invalid request")?),
     };
 
-    Ok(JSValue::boolean(&ctx, keep_alive))
+    Ok(keep_alive)
 }
 
 #[callback]
-fn op_http_request_redirect(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
-    request: JSObject,
-) -> JSResult<JSValue> {
+fn op_http_request_redirect(ctx: CallbackContext, request: JSObject) -> JSResult<u32> {
     let client = downcast_ref::<HttpRequest>(&request);
     let redirect: u8 = match client {
         Some(client) => client.redirect().into(),
         None => return Err(JSError::new_typ(&ctx, "[Op:Redirect] Invalid request")?),
     };
 
-    Ok(JSValue::number(&ctx, redirect as f64))
+    Ok(redirect as u32)
 }
 
 #[callback]
 fn op_http_request_redirect_count(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
+    ctx: CallbackContext,
     request: JSObject,
-) -> JSResult<JSValue> {
+) -> JSResult<u32> {
     let client = downcast_ref::<HttpRequest>(&request);
     let redirect_count = match client {
         Some(client) => client.redirect_count(),
@@ -260,19 +321,13 @@ fn op_http_request_redirect_count(
         }
     };
 
-    Ok(JSValue::number(&ctx, redirect_count as f64))
+    Ok(redirect_count as u32)
 }
 
 #[callback]
-fn op_http_request_body(
-    ctx: JSContext,
-    _: JSObject,
-    _: JSObject,
-    request: JSObject,
-) -> JSResult<JSValue> {
-    // SAFETY: take_body requires &mut self.
-    let client = unsafe { downcast_ref_mut::<HttpRequest>(&request) };
-    let client = match client {
+fn op_http_request_body(ctx: CallbackContext, request: JSObject) -> JSResult<JSValue> {
+    let client = downcast_ref_mut::<HttpRequest>(&request);
+    let mut client = match client {
         Some(client) => client,
         None => return Err(JSError::new_typ(&ctx, "[Op:Body] Invalid request")?),
     };

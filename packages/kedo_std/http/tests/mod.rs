@@ -15,7 +15,7 @@ pub mod test_utils {
 
     pub async fn start_test_server<F>(
         handler: fn(Request<body::Incoming>) -> F,
-        signal: tokio::sync::broadcast::Receiver<()>,
+        mut signal: tokio::sync::broadcast::Receiver<()>,
         server_port: u16,
     ) -> Result<(), Box<dyn Error>>
     where
@@ -27,7 +27,10 @@ pub mod test_utils {
         println!("Listening on http://{}", addr);
 
         loop {
-            let (tcp, remote_address) = listener.accept().await?;
+            let (tcp, remote_address) = tokio::select! {
+                result = listener.accept() => result?,
+                _ = signal.recv() => break,
+            };
             let io = TokioIo::new(tcp);
             println!("Accepted connection from {:?}", remote_address);
             let mut signal_clone = signal.resubscribe();

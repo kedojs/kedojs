@@ -33,8 +33,11 @@ pub enum HttpServerError {
     ChannelClosed,
 }
 
+/// Socket address variants accepted by the HTTP server builder.
 pub enum HttpSocketAddr {
+    /// TCP socket address.
     IpSocket(std::net::SocketAddr),
+    /// Unix socket address placeholder. Binding is not currently implemented.
     #[cfg(unix)]
     UnixSocket(tokio::net::unix::SocketAddr),
 }
@@ -52,14 +55,17 @@ impl From<tokio::net::unix::SocketAddr> for HttpSocketAddr {
     }
 }
 
-/// A channel for sending HTTP responses back to the client.
-/// This is a one-shot channel that allows the server to send a single response
+/// A one-shot channel for sending a single HTTP response back to the client.
 pub type HttpResponseChannel = tokio::sync::oneshot::Sender<Response<HttpBody>>;
 
 type HttpServerResult =
     Result<(HttpServer, UnboundedBufferChannelReader<HttpRequestEvent>), HttpServerError>;
 
 /// A request event to be processed by the server.
+///
+/// Each event owns the incoming Hyper request and one response channel. The
+/// response channel is optional so JS-facing resource wrappers can take it and
+/// enforce one-shot send semantics.
 #[derive(Debug)]
 pub struct HttpRequestEvent {
     pub req: Request<Incoming>,
@@ -67,6 +73,7 @@ pub struct HttpRequestEvent {
 }
 
 impl HttpRequestEvent {
+    /// Create a request event with an unsent response channel.
     pub fn new(req: Request<Incoming>, channel: HttpResponseChannel) -> Self {
         Self {
             req,
@@ -74,6 +81,9 @@ impl HttpRequestEvent {
         }
     }
 
+    /// Send a response if the response channel is still available.
+    ///
+    /// A dropped receiver is treated as a closed client and is ignored.
     pub fn response(self, res: Response<HttpBody>) {
         if let Some(channel) = self.channel {
             let _ = channel.send(res);
@@ -81,13 +91,14 @@ impl HttpRequestEvent {
     }
 }
 
-/// An asynchronous function from a `Request` to a `Response`.
-/// The `Service` trait is a simplified interface making it easy to write
-/// network applications in a modular and reusable way, decoupled from the
-/// underlying protocol.
+/// Running HTTP server handle.
+///
+/// The server owns its TCP listener, event-channel writer, configuration, and
+/// optional TLS acceptor. `listen` moves the server into a Tokio task and
+/// returns a `ShutdownServer` handle for cooperative shutdown.
 pub struct HttpServer {
     channel: UnboundedBufferChannelWriter<HttpRequestEvent>,
-    config: HttpConfig,
+    _config: HttpConfig,
     /// The TCP listener for the server.
     /// This is used to accept incoming connections.
     tcp_listener: TcpListener,
@@ -99,14 +110,17 @@ pub struct ShutdownServer {
 }
 
 impl ShutdownServer {
+    /// Create a shutdown handle from a watch sender.
     pub fn new(signal: tokio::sync::watch::Sender<()>) -> Self {
         Self { signal }
     }
 
+    /// Request server shutdown.
     pub fn shutdown(&self) {
         let _ = self.signal.send(());
     }
 
+    /// Return whether all shutdown receivers have been dropped.
     pub fn is_shutdown(&self) -> bool {
         self.signal.receiver_count() == 0
     }
@@ -148,6 +162,7 @@ async fn http_accept_connection<T>(
 }
 
 impl HttpServer {
+    /// Create a server from already constructed listener and request channel.
     pub fn new(
         channel: UnboundedBufferChannelWriter<HttpRequestEvent>,
         tcp_listener: TcpListener,
@@ -157,7 +172,7 @@ impl HttpServer {
         Self {
             channel,
             tcp_listener,
-            config,
+            _config: config,
             acceptor,
         }
     }
@@ -223,6 +238,7 @@ impl HttpServer {
         }
     }
 
+    /// Spawn the server accept loop and return a shutdown handle.
     pub fn listen(self) -> ShutdownServer {
         let (shutdown_signal, shutdown_receiver) = tokio::sync::watch::channel(());
         let shutdown_server = ShutdownServer::new(shutdown_signal);
@@ -243,7 +259,7 @@ impl HttpServer {
     }
 }
 
-/// Configuration for HTTP server
+/// Configuration for HTTP server protocol behavior.
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
     /// Enable HTTP/1.1 protocol
@@ -264,6 +280,11 @@ impl Default for HttpConfig {
     }
 }
 
+/// Builder for binding a KedoJS HTTP server.
+///
+/// `bind` creates the listener if one was not supplied, creates the internal
+/// request-event channel, and returns both the server and the reader side of
+/// that channel. Unix socket support is currently rejected during binding.
 pub struct HttpServerBuilder {
     config: HttpConfig,
     tls_config: Option<tokio_rustls::rustls::ServerConfig>,
@@ -347,12 +368,9 @@ impl HttpServerBuilder {
             .acquire_reader()
             .ok_or(HttpServerError::ChannelClosed)?;
 
-        let acceptor = match self.tls_config {
-            Some(tls_config) => Some(tokio_rustls::TlsAcceptor::from(Arc::new(
-                tls_config.clone(),
-            ))),
-            None => None,
-        };
+        let acceptor = self
+            .tls_config
+            .map(|tls_config| tokio_rustls::TlsAcceptor::from(Arc::new(tls_config)));
 
         let server = HttpServer::new(sender, tcp_listener, self.config.clone(), acceptor);
         Ok((server, reader))
@@ -494,21 +512,18 @@ mod tests {
         path: &str,
     ) -> Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>> {
         let certfile = PathBuf::from(path);
-        let certs =
-            tokio_rustls::rustls::pki_types::CertificateDer::pem_file_iter(certfile)
-                .expect("Failed to load certificates")
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-        certs
+        tokio_rustls::rustls::pki_types::CertificateDer::pem_file_iter(certfile)
+            .expect("Failed to load certificates")
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
     }
 
     fn load_private_key(
         path: &str,
     ) -> tokio_rustls::rustls::pki_types::PrivateKeyDer<'static> {
         let keyfile = PathBuf::from(path);
-        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::from_pem_file(keyfile)
-            .expect("Failed to load private key");
-        key
+        tokio_rustls::rustls::pki_types::PrivateKeyDer::from_pem_file(keyfile)
+            .expect("Failed to load private key")
     }
 
     fn get_free_port() -> u16 {
@@ -543,12 +558,11 @@ mod tests {
         let handler = server.listen();
         tokio::join!(
             async move {
-                while let Some(event) = reader.next().await {
+                if let Some(event) = reader.next().await {
                     let mut req_event = event;
                     let req = req_event.req;
                     let res = handle_request(req);
                     let _ = req_event.channel.take().unwrap().send(res);
-                    break;
                 }
             },
             async move {
@@ -562,7 +576,7 @@ mod tests {
     }
 
     async fn send_client_request(request: HttpRequest) -> (String, u16) {
-        let client = FetchClient::new();
+        let client = FetchClient::new().unwrap();
         let mut response = {
             let mut last_error = None;
             let mut response = None;
@@ -610,10 +624,10 @@ mod tests {
         while let Some(chunk) = body.next().await {
             buffer.extend_from_slice(&chunk.unwrap());
         }
-        return (
+        (
             String::from_utf8(buffer).unwrap(),
             response.status().as_u16(),
-        );
+        )
     }
 
     async fn create_https_server(
@@ -628,12 +642,12 @@ mod tests {
         let certs = load_certs(pem_file.to_str().unwrap());
         let key = load_private_key(key_file.to_str().unwrap());
 
-        return HttpServerBuilder::new(HttpSocketAddr::IpSocket(addr))
+        HttpServerBuilder::new(HttpSocketAddr::IpSocket(addr))
             .tls_config(certs, key)
             .expect("Failed to create TLS config")
             .bind()
             .await
-            .unwrap();
+            .unwrap()
     }
 
     #[tokio::test]
@@ -661,12 +675,11 @@ mod tests {
 
         tokio::join!(
             async move {
-                while let Some(event) = reader.next().await {
+                if let Some(event) = reader.next().await {
                     let mut req_event = event;
                     let req = req_event.req;
                     let res = handle_request(req);
                     let _ = req_event.channel.take().unwrap().send(res);
-                    break;
                 }
             },
             async move {

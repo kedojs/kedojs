@@ -6,6 +6,11 @@ use http_body_util::combinators::BoxBody;
 use hyper::body::{Body, Incoming};
 use std::pin::Pin;
 
+/// Stream wrapper around Hyper's incoming HTTP body.
+///
+/// This type yields non-empty data frames as `Bytes` and converts Hyper body
+/// errors into `FetchError`. It owns the Hyper `Incoming` body and is polled by
+/// the async HTTP/fetch machinery, not from JavaScript directly.
 #[derive(Debug)]
 pub struct IncomingBodyStream(Incoming);
 
@@ -40,19 +45,17 @@ impl Stream for IncomingBodyStream {
 }
 
 impl IncomingBodyStream {
+    /// Wrap a Hyper incoming body stream.
     pub fn new(incoming: Incoming) -> Self {
         IncomingBodyStream(incoming)
     }
-
-    #[cfg(test)]
-    pub fn new_test() -> Self {
-        unsafe {
-            let incoming = std::mem::zeroed();
-            IncomingBodyStream(incoming)
-        }
-    }
 }
 
+/// Stream wrapper for internally produced request or response body chunks.
+///
+/// Chunks come from an unbounded KedoJS buffer-channel reader. Empty chunks are
+/// skipped, non-empty chunks are converted to `Bytes`, and channel closure ends
+/// the stream.
 #[derive(Debug)]
 pub struct InternalBodyStream(UnboundedBufferChannelReader<Vec<u8>>);
 
@@ -87,6 +90,7 @@ impl Stream for InternalBodyStream {
 }
 
 impl InternalBodyStream {
+    /// Wrap an internal byte-channel reader as a body stream.
     pub fn new(stream: UnboundedBufferChannelReader<Vec<u8>>) -> Self {
         InternalBodyStream(stream)
     }
@@ -122,4 +126,5 @@ impl Body for InternalBodyStream {
     }
 }
 
+/// Boxed HTTP body type used by KedoJS fetch and server code.
 pub type HttpBody = BoxBody<bytes::Bytes, FetchError>;
